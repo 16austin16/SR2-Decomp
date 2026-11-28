@@ -564,3 +564,47 @@ pub fn rescue(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, w: &mut Wor
     }
     None
 }
+
+// ---- worlds that read the judge's own memory ---------------------------------------------------------------------
+
+/// Whether the original, on world `w`, read or wrote memory outside the world (a computed address that lands in the
+/// judge's own heap, stacks or modules). What it finds there changes between the two runs, so a difference on such
+/// a world says nothing about the port.
+pub fn touches_host(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, w: &World) -> bool {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, VirtualQuery};
+    sys::FULL_LOG.store(true, std::sync::atomic::Ordering::SeqCst);
+    sys::TRACE.store(true, std::sync::atomic::Ordering::SeqCst);
+    unsafe { sys::STEP_N = 0 };
+    let _ = run_world(env, e, info, seed, w);
+    sys::TRACE.store(false, std::sync::atomic::Ordering::SeqCst);
+    sys::FULL_LOG.store(false, std::sync::atomic::Ordering::SeqCst);
+    let log: Vec<[u32; 9]> = unsafe {
+        let p = &*(&raw const sys::STEP_LOG);
+        p[..sys::STEP_N].to_vec()
+    };
+    let tls = exec::fake_tls_range();
+    for step in &log {
+        if !image::in_image(step[0] as usize) {
+            continue;
+        }
+        let Some(ins) = decode(env, step[0]) else { continue };
+        let regs: [u32; 8] = step[1..9].try_into().unwrap();
+        for k in 0..ins.op_count() {
+            if ins.op_kind(k) != OpKind::Memory || matches!(ins.mnemonic(), Mnemonic::Lea | Mnemonic::Nop) {
+                continue;
+            }
+            let Some(a) = ea(&ins, &regs) else { continue };
+            let au = a as usize;
+            if valid(a) || tls.contains(&au) {
+                continue;
+            }
+            // Outside the world: harmless if nothing is mapped there (the access faulted, the same on both sides).
+            let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let n = unsafe { VirtualQuery(au as *const _, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+            if n != 0 && m.State == MEM_COMMIT && m.Protect & 0x101 == 0 && m.Protect & 0xFE != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}

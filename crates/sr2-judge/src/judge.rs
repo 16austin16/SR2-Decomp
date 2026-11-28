@@ -289,7 +289,20 @@ pub(crate) enum CaseResult {
     Differ(Vec<String>),
 }
 
+/// One case, both sides. A difference on a world where the original touched the judge's own memory (a computed
+/// address outside the world that happens to be mapped) is not a verdict: it counts as a crash on both sides.
 pub(crate) fn run_case(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, verbose: bool, w: &world::World) -> CaseResult {
+    let r = run_case_raw(env, e, info, seed, verbose, w);
+    if matches!(r, CaseResult::Differ(_)) && repair::touches_host(env, e, info, seed, w) {
+        if verbose {
+            println!("    seed {seed:#x}: the original read the judge's own memory; not counted");
+        }
+        return CaseResult::BothFault;
+    }
+    r
+}
+
+fn run_case_raw(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, verbose: bool, w: &world::World) -> CaseResult {
     if verbose {
         // Printed before the runs, so a case that kills the judge can be found.
         println!("    seed {seed:#x} starts");
@@ -608,6 +621,10 @@ pub fn judge(env: &mut Env, e: &RegEntry, o: &Opts) -> Verdict {
     if len < 5 || !image::in_image(e.addr) || !image::in_image(e.addr + len - 1) {
         v.note = "bad address or body".into();
         return v;
+    }
+    if env.img.orig(e.addr, len) != e.body.as_slice() {
+        // A patch an earlier port left behind would show up here: start again from the file first.
+        env.img.reload();
     }
     if env.img.orig(e.addr, len) != e.body.as_slice() {
         v.note = "the pinned body differs from the exe's bytes".into();

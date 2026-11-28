@@ -43,6 +43,13 @@ impl Image {
                 "the game's address range is not reserved: run sr2-judge normally, not as the child"
             );
         }
+        let img = Image { pristine: Self::file_image() };
+        img.restore_all();
+        img
+    }
+
+    /// The exe's sections as they are in the file.
+    fn file_image() -> Vec<u8> {
         let exe = std::fs::read(exe_path()).expect("read bin/SR2_pc.unpacked.exe");
         let u32at = |o: usize| u32::from_le_bytes(exe[o..o + 4].try_into().unwrap()) as usize;
         let u16at = |o: usize| u16::from_le_bytes(exe[o..o + 2].try_into().unwrap()) as usize;
@@ -56,9 +63,13 @@ impl Image {
             let n = rsz.min(vsz);
             pristine[va..va + n].copy_from_slice(&exe[raw..raw + n]);
         }
-        let img = Image { pristine };
-        img.restore_all();
-        img
+        pristine
+    }
+
+    /// Start again from the file: a callee patch left behind by an earlier port (none should be) is dropped.
+    pub fn reload(&mut self) {
+        self.pristine = Self::file_image();
+        self.restore_all();
     }
 
     pub fn restore_all(&self) {

@@ -105,6 +105,8 @@ Where things are:
   - A call the port makes through a function pointer or vtable pops what the original's call at the same position
     popped (a helper that leaves the cleanup to the callee works as in the game).
   - Up to 4096 callee calls per run.
+  - A difference on a world where the original read or wrote memory outside the world (a computed address that
+    lands in the judge's own heap) is not counted: the judge's memory changes between the two runs.
 - What it compares on every case: all general registers (ECX / EDX too), ESP, x87 depth and ST0, XMM0-7, the stack
   arguments, every byte of the arena and every page of the exe image that was written, and the ordered list of calls
   to functions outside the body (target, the registers the callee reads, its stack arguments, x87 depth). A fault on
@@ -113,7 +115,7 @@ Where things are:
 - To override a wrongly detected callee (stack size, float result, which registers it keeps), ask the coordinator; do not
   edit `callees.toml` yourself.
 - Judge source hash (SHA-256 of `crates/sr2-judge/src/*.rs`, `build.rs`, `callees.toml` and `crates/sr2-hook/src/registry.rs`):
-  `261478f18c2eb8fde1ba08369684b2500aacb0563b5a8088345f000dccb8f25f`. If a run prints a different hash, stop and tell the coordinator.
+  `99a0132335447eca1df58d0084699fcfa6696596256935d0c76f407f0963890b`. If a run prints a different hash, stop and tell the coordinator.
 
 ## Checks
 - Pure functions: a relocated-original shadow (detour::relocate) for the first 3000 calls, keeping the

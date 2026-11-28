@@ -54,6 +54,12 @@ pub const TLS_BLOCK: usize = crate::world::ARENA_BASE + crate::world::ARENA_SIZE
 static FAKE_TLS: [u32; 64] = [TLS_BLOCK as u32; 64];
 /// The thread's real TLS array while a run has the fake one in place (0 otherwise).
 pub static mut REAL_TLS: u32 = 0;
+
+/// The fake TLS array itself (game code reads it during a run).
+pub fn fake_tls_range() -> std::ops::Range<usize> {
+    let a = (&raw const FAKE_TLS) as usize;
+    a..a + std::mem::size_of_val(&FAKE_TLS)
+}
 pub static NO_TLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Set per function: its body reads the TLS array (`fs:[0x2C]`). Only then does a run get the fake one, since the
 /// port's own Rust code would otherwise write its thread-locals into the fake block.

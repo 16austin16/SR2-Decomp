@@ -39,8 +39,8 @@ The work agreed for later, in rough priority order. Done items move to the commi
      longer reruns its tail. All ports at 200 cases: PASS 4791, FAIL 716, INCONCLUSIVE 32, ERROR 18, from
      4659 / 600 / 297 / 1.)
      Still open:
-     - (Done: the 17 short pinned bodies are extended; 16 PASS. 0xC1CF50 page_mempool::vf23 (round 10) FAILs: the
-       port hangs on a steered world where the original returns.) 0x4471D0 ai_order_k00_net_read stays ERROR:
+     - (Done: the 17 short pinned bodies are extended; 16 PASS. 0xC1CF50 page_mempool::vf23 now PASSes too: its
+       FAIL came from a world where the original read the judge's own heap, which the judge now discards.) 0x4471D0 ai_order_k00_net_read stays ERROR:
        its callees 0x447CD0 and 0x447CD3 are too close to patch both.
      - 32 INCONCLUSIVE: mostly low coverage where one-location steering cannot reach a path (multi-step
        conditions, loops over tables); weather_update, net_pool_find_by_id_c and mission_restart_from_checkpoint
