@@ -51,6 +51,11 @@ pub struct Callee {
     /// The callee fills an output structure through stack argument `.0`, `.1` bytes long: the stub writes
     /// seeded values there.
     pub out_arg: Option<(u8, u16)>,
+    /// `ret_n` is a guess (an import thunk `jmp [IAT]`, whose real callee is outside the exe): the judge
+    /// calibrates it on the original before judging.
+    pub ret_uncertain: bool,
+    /// Bytes pushed before the call at any call site (upper bound on `ret_n` when calibrating).
+    pub push_bound: u16,
 }
 
 #[derive(Default, Debug)]
@@ -62,8 +67,13 @@ pub struct FnInfo {
     pub indirect_calls: usize,
     /// Indirect call sites: (return address, bytes the callee pops).
     pub indirect_sites: Vec<(u32, u16)>,
+    /// For each indirect site: the bytes pushed since the last ESP adjustment, an upper bound on its pop.
+    pub site_push_bound: Vec<u16>,
     /// How many of those call through the import table.
     pub import_calls: usize,
+    /// Basic-block leaders of the body (sorted): the entry, every branch target inside it, and every
+    /// instruction after a branch, call-free exit or return.
+    pub blocks: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -423,13 +433,58 @@ impl Analyzer {
         }
         let lo = addr;
         let hi = addr + body.len();
+        {
+            let mut b: Vec<u32> = vec![addr as u32];
+            for ins in &instrs {
+                let f = ins.flow_control();
+                if matches!(f, FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall) {
+                    continue;
+                }
+                if ins.op0_kind() == OpKind::NearBranch32 {
+                    let t = ins.near_branch_target() as usize;
+                    if (lo..hi).contains(&t) {
+                        b.push(t as u32);
+                    }
+                }
+                let n = ins.next_ip() as usize;
+                if (lo..hi).contains(&n) && f == FlowControl::ConditionalBranch {
+                    b.push(n as u32);
+                }
+            }
+            // Only leaders that start a decoded instruction (int3 padding and data are not blocks).
+            let starts: std::collections::BTreeSet<u32> = instrs.iter().map(|i| i.ip() as u32).collect();
+            b.retain(|x| starts.contains(x));
+            b.sort_unstable();
+            b.dedup();
+            info.blocks = b;
+        }
         #[derive(Default)]
         struct Ext {
             is_call: bool,
             is_jmp: bool,
             float: bool,
             cleanup: usize,
+            pushed: u16,
         }
+        // Bytes pushed right before instruction `idx`, back to the previous call, branch or ESP adjustment.
+        let pushes_before = |idx: usize| -> u16 {
+            let mut n = 0u16;
+            for p in instrs[..idx].iter().rev() {
+                if p.flow_control() != FlowControl::Next {
+                    break;
+                }
+                match p.mnemonic() {
+                    Mnemonic::Push => n += 4,
+                    Mnemonic::Pushad => n += 32,
+                    _ => {
+                        if p.op_count() > 0 && p.op0_kind() == OpKind::Register && p.op0_register() == Register::ESP {
+                            break;
+                        }
+                    }
+                }
+            }
+            n
+        };
         let mut ext: BTreeMap<usize, Ext> = BTreeMap::new();
         let mut own_rets: BTreeMap<u32, usize> = BTreeMap::new();
         let mut factory = InstructionInfoFactory::new();
@@ -472,6 +527,7 @@ impl Analyzer {
                         }
                     }
                     info.indirect_sites.push((ins.next_ip() as u32, pop));
+                    info.site_push_bound.push(if cdecl { 0 } else { pushes_before(idx).max(pop) });
                     if ins.op0_kind() == OpKind::Memory
                         && ins.memory_base() == Register::None
                         && ins.memory_index() == Register::None
@@ -489,6 +545,7 @@ impl Analyzer {
                             let e = ext.entry(t).or_default();
                             if ins.flow_control() == FlowControl::Call {
                                 e.is_call = true;
+                                e.pushed = e.pushed.max(pushes_before(idx));
                                 // cdecl cleanup and a result consumed from ST0, read off the call site
                                 if let Some(n) = instrs.get(idx + 1) {
                                     if n.mnemonic() == Mnemonic::Add
@@ -549,6 +606,13 @@ impl Analyzer {
             let s = self.summarize(img, t, 0);
             let ov = self.overrides.get(&t).cloned().unwrap_or_default();
             let ret_n = ov.ret_n.unwrap_or(s.ret_n);
+            // An import thunk: `jmp dword ptr [IAT slot]`.
+            let tb = img.orig(t, 6);
+            let thunk = tb[0] == 0xFF && tb[1] == 0x25 && {
+                let a = u32::from_le_bytes([tb[2], tb[3], tb[4], tb[5]]) as usize;
+                (0xDB_8000..0xDB_8440).contains(&a)
+            };
+            let ret_uncertain = thunk && ov.ret_n.is_none();
             let mut nargs = if ret_n > 0 { (ret_n / 4) as usize } else { e.cleanup };
             if let Some(a) = ov.args {
                 nargs = a;
@@ -577,6 +641,8 @@ impl Analyzer {
                 import: false,
                 pop_st0: ov.pop_st0.unwrap_or(false),
                 out_arg: ov.out_arg.map(|a| (a, ov.out_size.unwrap_or(4))),
+                ret_uncertain,
+                push_bound: e.pushed,
             });
         }
         if !info.indirect_sites.is_empty() {
@@ -594,6 +660,8 @@ impl Analyzer {
                 import: false,
                 pop_st0: false,
                 out_arg: None,
+                ret_uncertain: false,
+                push_bound: 0,
             });
             if info.import_calls > 0 {
                 // Imports are stdcall / cdecl Windows and CRT functions: no register argument.
@@ -610,6 +678,8 @@ impl Analyzer {
                     import: true,
                     pop_st0: false,
                     out_arg: None,
+                    ret_uncertain: false,
+                push_bound: 0,
                 });
             }
         }

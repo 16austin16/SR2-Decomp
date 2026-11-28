@@ -34,6 +34,16 @@ Where things are:
   and police helicopters stopped tracking the player (2026-11-26).
 - No inline / naked asm that copies the original body. A port must be Rust; asm is only for thunks.
 - Decode jump tables from their bytes.
+- (Round 10) Functions that keep locals at `sub esp, N` and leave a pointer to one in ECX / EDX / ESI: use a
+  framed thunk (`sub esp, FRAME` before pushad, port_p6.rs `thunk_f!`) so the locals sit at the original's
+  addresses. Without it such ports FAIL on registers.
+- (Round 10) After a callee, use the registers the callee left (the judge's stubs clobber them), not saved copies.
+- (Round 10) Indirect callees see the original's stack words above their arguments (saved registers, return
+  address, caller args), and the judge compares several of them: rebuild them (port_p5.rs `frame()`, port_p7.rs
+  `tail8`).
+- (Round 10) rustc dropped the upper bytes in `(eax & 0xFFFF_FF00) | b` written to a saved register once
+  (port_p5.rs trip_complication::vf15); a byte store through a pointer fixed it. Null-pointer reads can be
+  optimised away: use volatile reads where the original's fault matters (port_p1.rs).
 - For C++ objects built on the stack, reserve a buffer of the same size and alignment, and call the
   constructor / destructor by address on every path the original does.
 - Size every stack buffer exactly as the original does, and bound every count.
@@ -56,9 +66,25 @@ Where things are:
   `cargo build --release -p sr2-judge --target i686-pc-windows-msvc`
   `target/i686-pc-windows-msvc/release/sr2-judge.exe 0xADDR --cases 500` (or a port name; `--verbose` prints every case;
   `--list` lists the registered ports; `--all [--cases N]` judges every port except portlib's EXCLUDED ones).
-- Verdicts: PASS (every non-faulting case matched and at least 20% of the cases ran without faulting), FAIL (first
-  differences are printed), INCONCLUSIVE (fewer than 20% of the cases ran clean: the function needs inputs the random
-  worlds rarely give; say so in the report, do not call it passed), ERROR (the pinned body does not match the exe).
+- Verdicts: PASS (every non-faulting case matched, at least 20 cases ran without faulting, and the clean cases reached
+  at least half of the function's blocks), FAIL (first differences are printed), INCONCLUSIVE (fewer than 20 clean
+  cases even after the extension below, or "low coverage": a function of 4+ blocks whose clean cases reached under
+  half of them; say so in the report, do not call it passed), ERROR (the pinned body does not match the exe).
+- Every result notes "covered X of Y blocks in clean cases"; `--verbose` lists the blocks never reached.
+- Since 2026-11-28 (judge v2):
+  - Half of the worlds are pointer-rich (most values are valid arena pointers, callees mostly return objects); the
+    other half keep the plain mix with nulls and unmapped values.
+  - When fewer than 40 of the requested cases ran clean, the judge keeps going (up to 10x the cases or 30 s).
+  - Pop counts it can only guess (indirect call sites, `jmp [IAT]` import thunks) are calibrated on the original
+    first: the value with which the original returns with a balanced stack wins; the note says what changed. Ports no
+    longer need to work around "the original faulted but the port ran" caused by a wrong guess.
+  - Each indirect call compares only the stack dwords its own call site pops.
+  - The whole game image is non-executable while judging, except the function and the stubbed callee entries.
+  - Coverage: for matching cases a third, traced run of the original (trap flag) records which basic blocks ran.
+  - Script bindings (`luafn_*`) get a well-formed Lua 5.1 `lua_State` as argument 0 (top at +8, base at +0xC,
+    0-5 typed arguments, a CallInfo); its memory is compared like the arena.
+  - The arena is filled lazily per page from (seed, page), about 25x faster; `--all --jobs 8` judges every port
+    in parallel (about 20 minutes for all of them at 200 cases).
 - What it compares on every case: all general registers (ECX / EDX too), ESP, x87 depth and ST0, XMM0-7, the stack
   arguments, every byte of the arena and every page of the exe image that was written, and the ordered list of calls
   to functions outside the body (target, the registers the callee reads, its stack arguments, x87 depth). A fault on
@@ -67,7 +93,7 @@ Where things are:
 - To override a wrongly detected callee (stack size, float result, which registers it keeps), ask the coordinator; do not
   edit `callees.toml` yourself.
 - Judge source hash (SHA-256 of `crates/sr2-judge/src/*.rs`, `build.rs`, `callees.toml` and `crates/sr2-hook/src/registry.rs`):
-  `de20670583f4ba7f284aac07f713761294a94bbbf4a5271cbe760e57c28150ff`. If a run prints a different hash, stop and tell the coordinator.
+  `7ce32b0e02b9a5fc2d90d426207c41cc4488f7e3881b1b6d3c65d4bee35675e2`. If a run prints a different hash, stop and tell the coordinator.
 
 ## Checks
 - Pure functions: a relocated-original shadow (detour::relocate) for the first 3000 calls, keeping the

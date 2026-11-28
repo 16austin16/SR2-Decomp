@@ -125,6 +125,24 @@ pub fn alloc_fixed(addr: usize, size: usize, exec: bool) -> *mut u8 {
 pub static IN_CASE: AtomicBool = AtomicBool::new(false);
 pub static FAULT_CODE: AtomicU32 = AtomicU32::new(0);
 pub static FAULT_ADDR: AtomicU32 = AtomicU32::new(0);
+/// For an access violation: the data address that was read or written.
+pub static FAULT_DATA: AtomicU32 = AtomicU32::new(0);
+
+// ---- coverage: the original runs under the trap flag and every block leader it reaches is recorded ----
+/// True while the current run is traced.
+pub static TRACE: AtomicBool = AtomicBool::new(false);
+/// True while the original's bytes run (not the port): the stubs then wipe the stack below ESP.
+pub static ORIGINAL: AtomicBool = AtomicBool::new(false);
+pub static mut TRACE_LO: u32 = 0;
+pub static mut TRACE_HI: u32 = 0;
+pub static mut LEADERS: Vec<u32> = Vec::new();
+/// One flag per leader: reached in the current run.
+pub static mut HIT: [bool; 4096] = [false; 4096];
+pub static mut STEPS: u32 = 0;
+pub const MAX_STEPS: u32 = 20_000;
+/// The judge's own module (its code never runs traced).
+static HOST_LO: AtomicU32 = AtomicU32::new(0);
+static HOST_HI: AtomicU32 = AtomicU32::new(0);
 /// Tick (ms) when the current run started.
 pub static RUN_START: AtomicU32 = AtomicU32::new(0);
 static EXIT_EIP: AtomicUsize = AtomicUsize::new(0);
@@ -148,6 +166,7 @@ fn is_fault(code: u32) -> bool {
             | 0xC000_008C // array bounds
             | 0xC000_0025 // noncontinuable
             | 0xC000_00FD // stack overflow
+            | 0x8000_0001 // guard page (the test stack ran out)
             | 0x8000_0003 // breakpoint
             | 0x8000_0004 // single step
             | 0x8000_0002 // misaligned
@@ -158,17 +177,68 @@ fn is_fault(code: u32) -> bool {
 
 unsafe extern "system" fn veh(ep: *mut EXCEPTION_POINTERS) -> i32 {
     unsafe {
-        if !IN_CASE.load(Ordering::SeqCst) {
-            return 0;
-        }
         let rec = (*ep).ExceptionRecord;
         let code = (*rec).ExceptionCode as u32;
+        // Tracing for coverage: record block leaders, keep the trap flag on, stop after MAX_STEPS.
+        if code == 0x8000_0004 && TRACE.load(Ordering::Relaxed) && IN_CASE.load(Ordering::Relaxed) {
+            let c = &mut *(*ep).ContextRecord;
+            let eip = c.Eip;
+            if eip >= TRACE_LO && eip < TRACE_HI {
+                let l = &*(&raw const LEADERS);
+                if let Ok(k) = l.binary_search(&eip) {
+                    if k < HIT.len() {
+                        HIT[k] = true;
+                    }
+                }
+            }
+            STEPS += 1;
+            // Keep tracing in game code and the stubs; stop in the judge's own code (the recorder, the
+            // run exit), where `stub_common` turns it back on for the way back to the original.
+            let host = eip >= HOST_LO.load(Ordering::Relaxed) && eip < HOST_HI.load(Ordering::Relaxed);
+            if STEPS < MAX_STEPS && !host {
+                c.EFlags |= 0x100;
+            } else {
+                c.EFlags &= !0x100;
+            }
+            return -1;
+        }
+        // A first touch of an arena page: fill it and retry the instruction (not for execution attempts).
+        if code == 0xC000_0005
+            && (*rec).NumberParameters >= 2
+            && (*rec).ExceptionInformation[0] != 8
+            && crate::world::arena_fault((*rec).ExceptionInformation[1])
+        {
+            // The dispatch drops the trap flag: keep tracing (outside the judge's own code).
+            if TRACE.load(Ordering::Relaxed) && IN_CASE.load(Ordering::Relaxed) && STEPS < MAX_STEPS {
+                let c = &mut *(*ep).ContextRecord;
+                if !(c.Eip >= HOST_LO.load(Ordering::Relaxed) && c.Eip < HOST_HI.load(Ordering::Relaxed)) {
+                    c.EFlags |= 0x100;
+                }
+            }
+            return -1;
+        }
+        if !IN_CASE.load(Ordering::SeqCst) {
+            if is_fault(code) && code != 0x8000_0003 {
+                let c = &*(*ep).ContextRecord;
+                println!(
+                    "judge crash: exception {code:#x} at {:#x}, esp {:#x}, ebp {:#x}",
+                    (*rec).ExceptionAddress as usize,
+                    c.Esp,
+                    c.Ebp
+                );
+            }
+            return 0;
+        }
         if !is_fault(code) {
             return 0;
         }
         FAULT_CODE.store(code, Ordering::SeqCst);
         FAULT_ADDR.store((*rec).ExceptionAddress as u32, Ordering::SeqCst);
+        if code == 0xC000_0005 && (*rec).NumberParameters >= 2 {
+            FAULT_DATA.store((*rec).ExceptionInformation[1] as u32, Ordering::SeqCst);
+        }
         (*(*ep).ContextRecord).Eip = EXIT_EIP.load(Ordering::SeqCst) as u32;
+        (*(*ep).ContextRecord).EFlags &= !0x100;
         -1 // EXCEPTION_CONTINUE_EXECUTION
     }
 }
@@ -185,6 +255,11 @@ pub fn mark_run_start() {
 pub fn install_fault_machinery(exit_eip: usize) {
     EXIT_EIP.store(exit_eip, Ordering::SeqCst);
     unsafe {
+        let base = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as usize;
+        let pe = base + *((base + 0x3C) as *const u32) as usize;
+        let size = *((pe + 0x50) as *const u32) as usize;
+        HOST_LO.store(base as u32, Ordering::SeqCst);
+        HOST_HI.store((base + size) as u32, Ordering::SeqCst);
         AddVectoredExceptionHandler(1, Some(veh));
         let mut h: HANDLE = std::ptr::null_mut();
         let cur = GetCurrentProcess();
@@ -218,6 +293,7 @@ pub fn install_fault_machinery(exit_eip: usize) {
                         c.ContextFlags = 0x0001_0007; // CONTEXT_i386 | CONTROL | INTEGER | SEGMENTS
                         if GetThreadContext(h, &mut c) != 0 {
                             c.Eip = EXIT_EIP.load(Ordering::SeqCst) as u32;
+                            c.EFlags &= !0x100;
                             FAULT_CODE.store(HANG, Ordering::SeqCst);
                             FAULT_ADDR.store(0, Ordering::SeqCst);
                             SetThreadContext(h, &c);
@@ -236,8 +312,10 @@ pub fn install_fault_machinery(exit_eip: usize) {
 /// again. Used while judging one port.
 pub fn protect_text(keep: &[usize], restore: bool) {
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect};
-    let lo = crate::image::TEXT_LO & !(crate::image::PAGE - 1);
-    let hi = (crate::image::TEXT_HI + crate::image::PAGE - 1) & !(crate::image::PAGE - 1);
+    // The whole image, not only .text: the data sections are mapped executable too, and a garbage pointer
+    // chain that jumps into them would run data as code with a random stack pointer.
+    let lo = crate::image::BASE;
+    let hi = crate::image::BASE + crate::image::SIZE;
     let mut old = 0u32;
     let mut p = lo;
     while p < hi {

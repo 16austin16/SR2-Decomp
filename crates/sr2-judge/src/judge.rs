@@ -10,6 +10,14 @@ use crate::stubs::{self, splitmix};
 use crate::sys;
 use crate::world::{self, ARENA_BASE, ARENA_SIZE};
 
+/// Accumulated microseconds per phase (SR2J_PROF=1 prints them).
+pub static PROF: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+fn prof(i: usize, t: &mut std::time::Instant) {
+    let n = std::time::Instant::now();
+    PROF[i].fetch_add((n - *t).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    *t = n;
+}
+
 pub struct Opts {
     pub cases: u32,
     pub seed: u64,
@@ -44,6 +52,8 @@ pub struct Verdict {
     pub note: String,
     /// What differed in the failing case: regs, esp, x87, xmm, stack, calls, memory, fault.
     pub kinds: Vec<&'static str>,
+    /// (blocks reached in clean cases, blocks in the body).
+    pub covered: (u32, u32),
 }
 
 fn kinds_of(diffs: &[String]) -> Vec<&'static str> {
@@ -59,7 +69,7 @@ fn kinds_of(diffs: &[String]) -> Vec<&'static str> {
             "stack"
         } else if d.starts_with("callee call") {
             "calls"
-        } else if d.starts_with("arena") || d.starts_with("image") {
+        } else if d.starts_with("arena") || d.starts_with("image") || d.starts_with("lua state") {
             "memory"
         } else if d.starts_with("the original faulted") || d.starts_with("the port faulted") {
             "fault"
@@ -76,8 +86,6 @@ fn kinds_of(diffs: &[String]) -> Vec<&'static str> {
 pub struct Env {
     pub img: Image,
     pub an: Analyzer,
-    arena_snap: Vec<u8>,
-    arena_a: Vec<u8>,
 }
 
 impl Env {
@@ -86,13 +94,38 @@ impl Env {
         sys::alloc_fixed(exec::STACK_BASE, exec::STACK_SIZE, false);
         sys::alloc_fixed(stubs::STUB_BASE, stubs::MAX_STUBS * stubs::STUB_SLOT, true);
         sys::alloc_fixed(stubs::VT_BASE, stubs::VT_SIZE, false);
+        sys::alloc_fixed(world::LUA_BASE, world::LUA_SIZE, false);
         exec::install_faults();
-        Env { img: Image::map(), an: Analyzer::new(), arena_snap: vec![0; ARENA_SIZE], arena_a: vec![0; ARENA_SIZE] }
+        world::init_arena();
+        Env { img: Image::map(), an: Analyzer::new() }
     }
 }
 
-fn arena() -> &'static mut [u8] {
-    unsafe { std::slice::from_raw_parts_mut(ARENA_BASE as *mut u8, ARENA_SIZE) }
+/// The world for a case; script bindings (luafn_*) get a well-formed lua_State as their argument.
+fn lua_world(seed: u64, info: &FnInfo, e: &RegEntry) -> world::World {
+    let mut w = world::make(seed, info);
+    if e.name.starts_with("luafn_") {
+        world::fill_lua(seed);
+        w.stack[0] = world::LUA_BASE as u32;
+        w.lua = true;
+    }
+    w
+}
+
+fn lua_bytes() -> &'static [u8] {
+    unsafe { std::slice::from_raw_parts(world::LUA_BASE as *const u8, world::LUA_SIZE) }
+}
+
+/// The bytes of arena page `i` as they are now (it must be filled).
+fn arena_page(i: usize) -> &'static [u8] {
+    unsafe { std::slice::from_raw_parts((ARENA_BASE + i * world::PAGE) as *const u8, world::PAGE) }
+}
+
+/// Arena page `i` as `seed` makes it.
+fn pristine_arena_page(seed: u64, i: usize) -> Vec<u8> {
+    let mut v = vec![0u32; world::PAGE / 4];
+    world::gen_page(seed, i, &mut v);
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
 fn fault_name(f: (u32, u32)) -> String {
@@ -100,7 +133,7 @@ fn fault_name(f: (u32, u32)) -> String {
         sys::HANG => "hang (over the time limit)".to_string(),
         sys::STUB_FLOOD => "over 1024 callee calls".to_string(),
         sys::PANIC => format!("panic: {}", sys::PANIC_MSG.lock().map(|m| m.clone()).unwrap_or_default()),
-        0xC000_0005 => format!("access violation at {:#x}", f.1),
+        0xC000_0005 => format!("access violation at {:#x} (data {:#x})", f.1, sys::FAULT_DATA.load(std::sync::atomic::Ordering::SeqCst)),
         c => format!("exception {c:#x} at {:#x}", f.1),
     }
 }
@@ -189,7 +222,9 @@ fn compare(a: &RunResult, b: &RunResult, info: &FnInfo) -> Vec<String> {
             if x.depth != y.depth {
                 why.push(format!("x87 depth {} vs {}", x.depth, y.depth));
             }
-            for k in 0..c.nargs.min(stubs::NSTACK) {
+            // An indirect call compares the dwords its own site pops (the original's site), not the largest site's.
+            let n = if c.indirect && x.pop != u16::MAX { x.pop as usize / 4 } else { c.nargs };
+            for k in 0..n.min(stubs::NSTACK) {
                 if !same_arg(x.stack[k], y.stack[k]) {
                     why.push(format!("stack arg {k} {:#x} vs {:#x}", x.stack[k], y.stack[k]));
                 }
@@ -240,24 +275,39 @@ enum CaseResult {
     Differ(Vec<String>),
 }
 
-fn run_case(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, verbose: bool) -> CaseResult {
-    let w = world::make(seed, info);
+fn run_case(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, verbose: bool, cover: Option<&mut Vec<bool>>) -> CaseResult {
+    if verbose {
+        // Printed before the runs, so a case that kills the judge can be found.
+        println!("    seed {seed:#x} starts");
+    }
+    let mut t = std::time::Instant::now();
+    let w = lua_world(seed, info, e);
     world::fill_arena(seed);
+    prof(0, &mut t);
     stubs::reset_vtables(&info.indirect_sites);
-    env.arena_snap.copy_from_slice(arena());
+    prof(1, &mut t);
     for (a, b) in &w.globals {
         unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), *a as *mut u8, b.len()) };
     }
     image::reset_watch();
+    prof(2, &mut t);
+    sys::ORIGINAL.store(true, std::sync::atomic::Ordering::SeqCst);
     let a = exec::run(e.addr, &w, seed);
+    sys::ORIGINAL.store(false, std::sync::atomic::Ordering::SeqCst);
+    prof(3, &mut t);
     let dirty_a = image::dirty_pages();
+    prof(2, &mut t);
     let saved_a: Vec<(usize, Vec<u8>)> = dirty_a
         .iter()
         .map(|&p| (p, unsafe { std::slice::from_raw_parts(p as *const u8, PAGE.min(image::BASE + image::SIZE - p)) }.to_vec()))
         .collect();
-    env.arena_a.copy_from_slice(arena());
+    let arena_a: Vec<(usize, Vec<u8>)> = world::touched_pages().into_iter().map(|i| (i, arena_page(i).to_vec())).collect();
+    let lua_a: Vec<u8> = if w.lua { lua_bytes().to_vec() } else { Vec::new() };
+    if w.lua {
+        world::fill_lua(seed);
+    }
     // Put the world back.
-    arena().copy_from_slice(&env.arena_snap);
+    world::fill_arena(seed);
     stubs::reset_vtables(&info.indirect_sites);
     for &p in &dirty_a {
         env.img.restore_page(p);
@@ -266,8 +316,11 @@ fn run_case(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, verbose: bool
         unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), *ad as *mut u8, b.len()) };
     }
     image::reset_watch();
+    prof(1, &mut t);
     let b = exec::run(e.thunk, &w, seed);
+    prof(3, &mut t);
     let dirty_b = image::dirty_pages();
+    prof(2, &mut t);
 
     let result = (|| {
         if verbose {
@@ -296,7 +349,20 @@ fn run_case(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, verbose: bool
             _ => {}
         }
         let mut d = compare(&a, &b, info);
-        diff_bytes("arena", ARENA_BASE, &env.arena_a, arena(), &mut d);
+        if w.lua && lua_a.as_slice() != lua_bytes() {
+            diff_bytes("lua state", world::LUA_BASE, &lua_a, lua_bytes(), &mut d);
+        }
+        let touched_b = world::touched_pages();
+        let mut ipages: Vec<usize> = arena_a.iter().map(|(i, _)| *i).chain(touched_b.iter().copied()).collect();
+        ipages.sort_unstable();
+        ipages.dedup();
+        for i in ipages {
+            let pa = arena_a.iter().find(|(k, _)| *k == i).map(|(_, v)| v.clone()).unwrap_or_else(|| pristine_arena_page(seed, i));
+            let pb = if touched_b.contains(&i) { arena_page(i).to_vec() } else { pristine_arena_page(seed, i) };
+            if pa != pb {
+                diff_bytes("arena", ARENA_BASE + i * world::PAGE, &pa, &pb, &mut d);
+            }
+        }
         let mut pages: Vec<usize> = dirty_a.iter().chain(dirty_b.iter()).copied().collect();
         pages.sort_unstable();
         pages.dedup();
@@ -335,11 +401,172 @@ fn run_case(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, verbose: bool
         }
     }
     image::reset_watch();
+    prof(4, &mut t);
+    // Coverage comes from a third, traced run of the original on the same world, only for cases that matched:
+    // the trap flag's exception frames land on the test stack and would change what the compared runs see in
+    // uninitialised locals.
+    if let (Some(c), CaseResult::Same) = (cover, &result) {
+        unsafe { sys::HIT = [false; 4096] };
+        sys::TRACE.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = run_original(env, e, info, seed);
+        sys::TRACE.store(false, std::sync::atomic::Ordering::SeqCst);
+        let hits: Vec<bool> = unsafe { sys::HIT[..info.blocks.len().min(4096)].to_vec() };
+        for (k, h) in hits.iter().enumerate() {
+            if *h {
+                c[k] = true;
+            }
+        }
+    }
     result
 }
 
+/// Run only the original bytes on `seed`'s world (arena from `arena`), then put memory back.
+fn run_original(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64) -> RunResult {
+    let w = lua_world(seed, info, e);
+    world::fill_arena(seed);
+    stubs::reset_vtables(&info.indirect_sites);
+    for (a, b) in &w.globals {
+        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), *a as *mut u8, b.len()) };
+    }
+    image::reset_watch();
+    sys::ORIGINAL.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = exec::run(e.addr, &w, seed);
+    sys::ORIGINAL.store(false, std::sync::atomic::Ordering::SeqCst);
+    for p in image::dirty_pages() {
+        env.img.restore_page(p);
+    }
+    for (ad, b) in &w.globals {
+        env.img.restore_page(*ad & !(PAGE - 1));
+        env.img.restore_page((*ad + b.len() - 1) & !(PAGE - 1));
+    }
+    image::reset_watch();
+    r
+}
+
+/// Seeds the calibration runs use (the first judging cases).
+const CAL_SEEDS: u32 = 32;
+
+#[derive(Clone, Copy)]
+enum Knob {
+    /// An indirect call site (index into `indirect_sites`).
+    Site(usize),
+    /// A direct callee whose `ret N` is a guess (callee id).
+    Ret(usize),
+}
+
+/// Pop counts the analysis can only guess (indirect call sites, import thunks): try each candidate on the
+/// original alone and keep the one with which it most often returns with a balanced stack. A wrong pop count
+/// makes the original misalign its own stack and fault, which used to show up as "the original faulted but the
+/// port ran to the end". Ties keep the analysis's value. Returns a note, empty when nothing changed.
+fn calibrate(env: &mut Env, e: &RegEntry, info: &mut FnInfo, o: &Opts) -> String {
+    let mut knobs: Vec<Knob> = (0..info.indirect_sites.len()).map(Knob::Site).collect();
+    knobs.extend(info.callees.iter().enumerate().filter(|(_, c)| c.ret_uncertain).map(|(i, _)| Knob::Ret(i)));
+    if knobs.is_empty() || std::env::var("SR2J_NOCAL").is_ok() {
+        return String::new();
+    }
+    let t0 = std::time::Instant::now();
+    let all_seeds: Vec<u64> =
+        (0..CAL_SEEDS).map(|case| splitmix(o.seed ^ (e.addr as u64).wrapping_mul(0x9E37_79B9) ^ ((case as u64) << 40))).collect();
+    let want = (exec::ESP_IN + 4) as u32 + info.own_ret_n;
+    // Worlds where the original hangs (each costs the full time limit) or dies before any callee call say
+    // nothing about pop counts: leave them out.
+    let mut seeds = Vec::new();
+    for &s in &all_seeds {
+        let r = run_original(env, e, info, s);
+        let hang = r.fault.is_some_and(|f| f.0 == sys::HANG || f.0 == sys::STUB_FLOOD);
+        if !hang && (r.fault.is_none() || !r.calls.is_empty()) {
+            seeds.push(s);
+        }
+    }
+    let n_seeds = seeds.len() as u32;
+    if n_seeds == 0 {
+        return String::new();
+    }
+    let score = |env: &mut Env, info: &FnInfo| -> u32 {
+        let mut n = 0;
+        for &s in seeds.iter() {
+            let r = run_original(env, e, info, s);
+            if r.fault.is_none() && r.esp == want {
+                n += 1;
+            }
+        }
+        n
+    };
+    let get = |info: &FnInfo, k: Knob| -> u16 {
+        match k {
+            Knob::Site(i) => info.indirect_sites[i].1,
+            Knob::Ret(i) => info.callees[i].ret_n as u16,
+        }
+    };
+    let set = |info: &mut FnInfo, k: Knob, v: u16| match k {
+        Knob::Site(i) => info.indirect_sites[i].1 = v,
+        Knob::Ret(i) => {
+            info.callees[i].ret_n = v as u32;
+            stubs::set_ret(i, v);
+        }
+    };
+    let before: Vec<u16> = knobs.iter().map(|&k| get(info, k)).collect();
+    let mut best = score(env, info);
+    let start = best;
+    'passes: for _ in 0..2 {
+        for &k in &knobs {
+            if best == n_seeds || t0.elapsed().as_secs() >= 20 {
+                break 'passes;
+            }
+            let cur = get(info, k);
+            let mut keep = cur;
+            // Never more than was pushed for the call: a larger pop can leave ESP pointing at unmapped memory,
+            // where Windows cannot even report the fault and kills the judge.
+            let bound = match k {
+                Knob::Site(i) => info.site_push_bound[i],
+                Knob::Ret(i) => info.callees[i].push_bound,
+            }
+            .min(0x40);
+            for v in (0..=bound).step_by(4) {
+                if v == cur || t0.elapsed().as_secs() >= 20 {
+                    continue;
+                }
+                set(info, k, v);
+                if std::env::var("SR2J_CALDBG").is_ok() {
+                    println!("cal try {} = {v}", match k { Knob::Site(i) => format!("site {i}"), Knob::Ret(i) => format!("ret {i}") });
+                }
+                let sc = score(env, info);
+                if sc > best {
+                    best = sc;
+                    keep = v;
+                }
+            }
+            set(info, k, keep);
+        }
+    }
+    let mut changed = Vec::new();
+    for (j, &k) in knobs.iter().enumerate() {
+        let now = get(info, k);
+        if now != before[j] {
+            let what = match k {
+                Knob::Site(i) => format!("call site ret {:#x}", info.indirect_sites[i].0),
+                Knob::Ret(i) => format!("callee {:#x}", info.callees[i].target),
+            };
+            changed.push(format!("{what}: pops {} -> {}", before[j], now));
+            if let Knob::Ret(i) = k {
+                let c = &mut info.callees[i];
+                c.nargs = c.nargs.max(now as usize / 4);
+            }
+        }
+    }
+    if changed.is_empty() {
+        return String::new();
+    }
+    // The shared indirect stubs compare as many stack dwords as the largest pop.
+    let most = info.indirect_sites.iter().map(|s| s.1 as usize / 4).max().unwrap_or(0);
+    for c in info.callees.iter_mut().filter(|c| c.indirect) {
+        c.nargs = most;
+    }
+    format!("calibrated pop counts ({start} -> {best} of {n_seeds} balanced original runs): {}", changed.join(", "))
+}
+
 pub fn judge(env: &mut Env, e: &RegEntry, o: &Opts) -> Verdict {
-    let mut v = Verdict { status: Status::Error, cases: 0, ok: 0, both_fault: 0, diffs: Vec::new(), note: String::new(), kinds: Vec::new() };
+    let mut v = Verdict { status: Status::Error, cases: 0, ok: 0, both_fault: 0, diffs: Vec::new(), note: String::new(), kinds: Vec::new(), covered: (0, 0) };
     let len = e.body.len();
     if len < 5 || !image::in_image(e.addr) || !image::in_image(e.addr + len - 1) {
         v.note = "bad address or body".into();
@@ -349,7 +576,7 @@ pub fn judge(env: &mut Env, e: &RegEntry, o: &Opts) -> Verdict {
         v.note = "the pinned body differs from the exe's bytes".into();
         return v;
     }
-    let info = env.an.analyze(&env.img, e.addr, &e.body);
+    let mut info = env.an.analyze(&env.img, e.addr, &e.body);
     // The callee patches must not touch each other or the body.
     let mut targets: Vec<usize> = info.callees.iter().filter(|c| !c.indirect).map(|c| c.target).collect();
     targets.sort_unstable();
@@ -384,10 +611,32 @@ pub fn judge(env: &mut Env, e: &RegEntry, o: &Opts) -> Verdict {
     if info.indirect_calls > 0 {
         notes.push(format!("{} indirect call site(s), stubbed through the vtable page", info.indirect_calls));
     }
-    for case in 0..o.cases {
+    let cal = calibrate(env, e, &mut info, o);
+    if !cal.is_empty() {
+        notes.push(cal);
+    }
+    // Run at least `o.cases` cases; while fewer than MIN_CLEAN of them ran without faulting, keep going (up to
+    // ten times as many cases, 30 seconds), so pointer-chasing functions still get enough real comparisons.
+    let mut covered = vec![false; info.blocks.len().min(4096)];
+    unsafe {
+        sys::LEADERS = info.blocks.clone();
+        sys::TRACE_LO = e.addr as u32;
+        sys::TRACE_HI = (e.addr + len) as u32;
+    }
+    let no_trace = std::env::var("SR2J_NOTRACE").is_ok();
+    const MIN_CLEAN: u32 = 40;
+    const INC_CLEAN: u32 = 20;
+    let t0 = std::time::Instant::now();
+    let max_cases = o.cases.saturating_mul(10);
+    for case in 0..max_cases {
+        if case >= o.cases && (v.ok >= MIN_CLEAN || t0.elapsed().as_secs() >= 30) {
+            break;
+        }
         let seed = splitmix(o.seed ^ (e.addr as u64).wrapping_mul(0x9E37_79B9) ^ ((case as u64) << 40));
         v.cases += 1;
-        match run_case(env, e, &info, seed, o.verbose) {
+        // Coverage: the first 400 cases trace the original; blocks count once a clean case reached them.
+        let cov = if case < 400 && !info.blocks.is_empty() && !no_trace { Some(&mut covered) } else { None };
+        match run_case(env, e, &info, seed, o.verbose, cov) {
             CaseResult::BothFault => v.both_fault += 1,
             CaseResult::Same => v.ok += 1,
             CaseResult::Differ(d) => {
@@ -403,15 +652,35 @@ pub fn judge(env: &mut Env, e: &RegEntry, o: &Opts) -> Verdict {
     sys::protect_text(&exec_pages, true);
     stubs::remove(&mut env.img, &saved);
     image::reset_watch();
-    if v.status == Status::Pass && (v.ok as u64) * 5 < v.cases as u64 {
+    if v.status == Status::Pass && v.ok < INC_CLEAN {
         v.status = Status::Inconclusive;
         notes.push(format!(
-            "only {} of {} cases ran without faulting ({:.0}% fault rate, both sides)",
+            "only {} of {} cases ran without faulting ({:.0}% fault rate, both sides; {INC_CLEAN} needed)",
             v.ok,
             v.cases,
             100.0 * v.both_fault as f64 / v.cases.max(1) as f64
         ));
     }
+    let nb = covered.len();
+    let nc = covered.iter().filter(|x| **x).count();
+    v.covered = (nc as u32, nb as u32);
+    // A pass that compared less than half of a branching function is not a pass.
+    if v.status == Status::Pass && nb >= 4 && nc * 2 < nb {
+        v.status = Status::Inconclusive;
+        notes.push(format!("low coverage: clean cases reached only {nc} of {nb} blocks"));
+    } else if nb > 0 {
+        notes.push(format!("covered {nc} of {nb} blocks in clean cases"));
+    }
+    if nb > 0 {
+        if o.verbose {
+            let missed: Vec<String> = info.blocks.iter().zip(&covered).filter(|(_, c)| !**c).map(|(b, _)| format!("{b:#x}")).collect();
+            println!("    blocks not reached in a clean case: {}", missed.join(" "));
+        }
+    }
     v.note = notes.join("; ");
+    if std::env::var("SR2J_PROF").is_ok() {
+        let p: Vec<u64> = PROF.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed) / 1000).collect();
+        println!("prof ms: world {} arena-copies {} write-watch {} runs {} compare+restore {}", p[0], p[1], p[2], p[3], p[4]);
+    }
     v
 }

@@ -29,9 +29,11 @@ pub struct CallRec {
     pub regs: [u32; 8],
     pub depth: u32,
     pub stack: [u32; NSTACK],
+    /// Bytes this call site pops (indirect calls of the original; u16::MAX = not a known site).
+    pub pop: u16,
 }
 
-const EMPTY_REC: CallRec = CallRec { id: 0, regs: [0; 8], depth: 0, stack: [0; NSTACK] };
+const EMPTY_REC: CallRec = CallRec { id: 0, regs: [0; 8], depth: 0, stack: [0; NSTACK], pop: u16::MAX };
 
 #[derive(Clone, Copy, Default)]
 pub struct StubInfo {
@@ -55,6 +57,8 @@ pub static mut IND_STUB: u32 = 0;
 /// The import stub's address (0 when the function makes no import calls).
 pub static mut IMP_STUB: u32 = 0;
 pub static mut NSTUBS: usize = 0;
+/// Address of the `ret imm16` operand of a direct stub whose pop count is calibrated (0 = fixed).
+pub static mut RET_AT: [usize; MAX_STUBS] = [0; MAX_STUBS];
 pub static mut LOG: [CallRec; LOG_CAP] = [EMPTY_REC; LOG_CAP];
 pub static mut LOG_N: usize = 0;
 pub static mut POISON: [u32; 4096] = [0; 4096];
@@ -77,6 +81,15 @@ pub fn splitmix(mut z: u64) -> u64 {
 fn mixed(r: u64) -> u32 {
     let v = (r >> 8) as u32;
     unsafe {
+        if crate::world::rich(SEED) {
+            // Pointer-rich world: callees mostly hand back objects.
+            return match r % 8 {
+                0 => 0,
+                1 => 1,
+                2 => v % 17,
+                _ => ARENA_LO + (v % (ARENA_LEN / 4)) * 4,
+            };
+        }
         match r % 8 {
             0 => 0,
             1 => 1,
@@ -116,17 +129,23 @@ pub extern "C" fn record(frame: *mut u32) -> u32 {
             return 1;
         }
         let info = TABLE[id];
+        let mut site_pop = u16::MAX;
         if info.indirect {
             // Pop what this call site pushed. Unknown sites (the port's own calls) pop nothing; the port's
             // call helpers restore ESP themselves.
             let ret = *frame.add(11);
-            let pop = IND_SITES[..IND_N].iter().find(|s| s.0 == ret).map_or(0, |s| s.1);
+            let site = IND_SITES[..IND_N].iter().find(|s| s.0 == ret);
+            let pop = site.map_or(0, |s| s.1);
+            if let Some(s) = site {
+                site_pop = s.1;
+            }
             let at = (STUB_BASE + id * STUB_SLOT + IND_RET_IMM) as *mut u16;
             at.write_unaligned(pop);
         }
         let rec = &mut LOG[LOG_N];
         LOG_N += 1;
         rec.id = id as u32;
+        rec.pop = site_pop;
         for k in 0..8 {
             rec.regs[k] = *frame.add(7 - k);
         }
@@ -190,6 +209,7 @@ pub fn install(img: &mut Image, callees: &[Callee]) -> Result<(), String> {
         NSTUBS = callees.len();
         IND_STUB = 0;
         IMP_STUB = 0;
+        RET_AT = [0; MAX_STUBS];
         for (id, c) in callees.iter().enumerate() {
             TABLE[id] =
                 StubInfo {
@@ -227,6 +247,10 @@ pub fn install(img: &mut Image, callees: &[Callee]) -> Result<(), String> {
                 } else {
                     IND_STUB = at as u32;
                 }
+            } else if c.ret_uncertain {
+                RET_AT[id] = at + b.len() + 1;
+                b.push(0xC2);
+                b.extend((c.ret_n as u16).to_le_bytes());
             } else if c.ret_n == 0 {
                 b.push(0xC3);
             } else {
@@ -245,6 +269,15 @@ pub fn install(img: &mut Image, callees: &[Callee]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Change the bytes a calibrated direct stub pops.
+pub fn set_ret(id: usize, n: u16) {
+    unsafe {
+        if RET_AT[id] != 0 {
+            (RET_AT[id] as *mut u16).write_unaligned(n);
+        }
+    }
 }
 
 /// Put the callees' original bytes back.

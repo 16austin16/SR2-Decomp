@@ -72,7 +72,7 @@ unsafe extern "C" fn run_raw() -> u32 {
         "push edi",
         "push ebp",
         "mov [{host}], esp",
-        "push dword ptr [{ctx} + {o_efl}]",
+        "push 0x202",
         "popfd",
         "fninit",
         "fldcw word ptr [{ctx} + {o_cw}]",
@@ -93,6 +93,9 @@ unsafe extern "C" fn run_raw() -> u32 {
         "mov ecx, [{ctx} + {o_in} + 4]",
         "mov edx, [{ctx} + {o_in} + 8]",
         "mov eax, [{ctx} + {o_in}]",
+        // The flags last, so a trace starts at the target's first instruction.
+        "push dword ptr [{ctx} + {o_efl}]",
+        "popfd",
         "jmp dword ptr [{ctx} + {o_target}]",
         ctx = sym CTX,
         host = sym HOST_ESP,
@@ -121,6 +124,9 @@ pub unsafe extern "C" fn after_call() {
         "mov esp, [{host}]",
         "pushfd",
         "pop dword ptr [{ctx} + {o_efl_out}]",
+        "pushfd",
+        "and dword ptr [esp], 0xFFFFFEFF",
+        "popfd",
         "fxsave [{ctx} + {o_fx}]",
         "fninit",
         "pop ebp",
@@ -159,6 +165,9 @@ pub unsafe extern "C" fn fault_exit() {
 pub unsafe extern "C" fn stub_common() {
     std::arch::naked_asm!(
         "pushfd",
+        "and dword ptr [esp], 0xFFFFFEFF",
+        "popfd",
+        "pushfd",
         "pushad",
         "sub esp, 144",
         "movups [esp], xmm0",
@@ -186,11 +195,39 @@ pub unsafe extern "C" fn stub_common() {
         "add esp, 144",
         "popad",
         "popfd",
+        // Wipe the 1.5 KB below ESP: it holds `record`'s frames, with return addresses into the judge's own
+        // code. A misaligned original (a wrong pop count) can later `ret` into one of them and run judge code
+        // on garbage, which corrupts the judge instead of faulting.
+        // Only in the original's runs: a port's call helper may keep its own frame below a switched ESP.
+        "cmp byte ptr [{orig}], 0",
+        "je 4f",
+        "push eax",
+        "push ecx",
+        "push edi",
+        "pushfd",
+        "lea edi, [esp - 0x600]",
+        "mov ecx, 0x180",
+        "xor eax, eax",
+        "cld",
+        "rep stosd",
+        "popfd",
+        "pop edi",
+        "pop ecx",
+        "pop eax",
+        "4:",
+        "cmp byte ptr [{trace}], 0",
+        "je 3f",
+        "pushfd",
+        "or dword ptr [esp], 0x100",
+        "popfd",
+        "3:",
         "ret",
         "2:",
         "jmp {fault}",
         record = sym stubs::record,
         fault = sym fault_exit,
+        trace = sym sys::TRACE,
+        orig = sym sys::ORIGINAL,
     )
 }
 
@@ -222,7 +259,8 @@ pub fn run(target: usize, w: &World, seed: u64) -> RunResult {
         }
         let c = &raw mut CTX;
         (*c).regs_in = w.regs;
-        (*c).efl_in = 0x202;
+        (*c).efl_in = if sys::TRACE.load(Ordering::Relaxed) { 0x302 } else { 0x202 };
+        sys::STEPS = 0;
         (*c).esp_in = ESP_IN as u32;
         (*c).target = target as u32;
         (*c).cw = 0x027F; // 53-bit precision, round to nearest, all exceptions masked
@@ -230,6 +268,14 @@ pub fn run(target: usize, w: &World, seed: u64) -> RunResult {
         (*c).xmm_in = w.xmm;
         (*c).regs_out = [0; 8];
         (*c).fx = [0; 512];
+        // A guard page near the bottom of the test stack: a run whose stack runs away (a misaligned original
+        // returning into itself) faults there while 16 KB are still free for the exception dispatch. Without
+        // it the fault lands below the stack, where Windows cannot dispatch it and kills the judge.
+        {
+            use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_READWRITE, VirtualProtect};
+            let mut old = 0u32;
+            VirtualProtect((STACK_BASE + 0x4000) as *const _, 0x1000, PAGE_READWRITE | PAGE_GUARD, &mut old);
+        }
         stubs::reset_run(seed);
         sys::FAULT_CODE.store(0, Ordering::SeqCst);
         sys::FAULT_ADDR.store(0, Ordering::SeqCst);

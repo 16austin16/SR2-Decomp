@@ -57,19 +57,53 @@ fn parent(args: &[String]) -> u32 {
     // --all: one child runs ports until it finishes or dies; a port that kills it is a FAIL and the
     // next child resumes after it.
     // --from N (parent only): begin at port N, for resuming a long run.
-    let mut start = args.iter().position(|a| a == "--from").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(0usize);
+    let start = args.iter().position(|a| a == "--from").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(0usize);
     let mut kept: Vec<String> = Vec::new();
-    let mut skip = false;
-    for a in args {
-        if skip {
-            skip = false;
-        } else if a == "--from" {
-            skip = true;
+    let mut jobs = 1usize;
+    let mut skip_next: Option<&str> = None;
+    for (i, a) in args.iter().enumerate() {
+        if let Some(what) = skip_next.take() {
+            if what == "jobs" {
+                jobs = a.parse().unwrap_or(1).clamp(1, 32);
+            }
+            continue;
+        }
+        if a == "--from" {
+            skip_next = Some("from");
+        } else if a == "--jobs" {
+            skip_next = Some("jobs");
         } else {
+            let _ = i;
             kept.push(a.clone());
         }
     }
     let base_args = kept.join(" ");
+    // --jobs N: N children at once, each judging every Nth port (--shard k/N).
+    let (mut rows, total) = if jobs == 1 {
+        run_all(base_args, start)
+    } else {
+        let handles: Vec<_> = (0..jobs)
+            .map(|k| {
+                let a = format!("{base_args} --shard {k}/{jobs}");
+                std::thread::spawn(move || run_all(a, start))
+            })
+            .collect();
+        let mut rows = Vec::new();
+        let mut total = 0;
+        for h in handles {
+            let (r, t) = h.join().unwrap_or_default();
+            rows.extend(r);
+            total = total.max(t);
+        }
+        (rows, total)
+    };
+    rows.sort_by_key(|r| r.idx);
+    summary(&rows, total);
+    0
+}
+
+/// One child (restarted after a port kills it) judging every port of `base_args`' selection from `start` on.
+fn run_all(base_args: String, mut start: usize) -> (Vec<Row>, usize) {
     let mut start_failures = 0;
     let mut rows: Vec<Row> = Vec::new();
     let mut total = 0usize;
@@ -131,10 +165,10 @@ fn parent(args: &[String]) -> u32 {
             }
         }
     }
-    summary(&rows, total);
-    0
+    (rows, total)
 }
 
+#[derive(Default)]
 struct Row {
     idx: usize,
     addr: String,
@@ -212,10 +246,12 @@ struct Cli {
     seed: u64,
     verbose: bool,
     start: usize,
+    /// (k, n): judge only every n-th port, starting at the k-th.
+    shard: (usize, usize),
 }
 
 fn parse_cli(args: &[String]) -> Cli {
-    let mut c = Cli { target: None, list: false, all: false, cases: None, seed: 1, verbose: false, start: 0 };
+    let mut c = Cli { target: None, list: false, all: false, cases: None, seed: 1, verbose: false, start: 0, shard: (0, 1) };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -229,6 +265,13 @@ fn parse_cli(args: &[String]) -> Cli {
             "--seed" => {
                 i += 1;
                 c.seed = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(1);
+            }
+            "--shard" => {
+                i += 1;
+                if let Some((k, n)) = args.get(i).and_then(|s| s.split_once('/')) {
+                    let (k, n) = (k.parse().unwrap_or(0), n.parse().unwrap_or(1usize).max(1));
+                    c.shard = (k % n, n);
+                }
             }
             "--start" => {
                 i += 1;
@@ -286,6 +329,9 @@ fn child(args: &[String]) -> i32 {
             list.iter().enumerate().filter(|(_, e)| e.excluded.is_none()).map(|(i, e)| (i, *e)).collect();
         let total = judged.len();
         for (n, (_, e)) in judged.iter().enumerate().skip(cli.start) {
+            if n % cli.shard.1 != cli.shard.0 {
+                continue;
+            }
             println!("BEGIN|{n}|{:#x}|{}|{total}", e.addr, e.name);
             let v = judge::judge(&mut env, e, &opts);
             println!(

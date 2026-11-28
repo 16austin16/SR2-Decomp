@@ -26,6 +26,13 @@ The work agreed for later, in rough priority order. Done items move to the commi
        --verbose and a single-case seed.
      - Newly visible real FAILs to fix: the render_list*_add family (0x52FDA0..0x5300A0, ECX / EDX leftovers
        after the import call), 0x47CDB0 audio_voice_slot_alloc, 0x68E560 gameplay_exit.
+   - (Done 2026-11-28, judge v2: pop-count calibration on the original; import thunks calibrated; per-site stack
+     args at indirect calls; pointer-rich worlds for half the cases; adaptive case count; a Lua state for luafn_*;
+     block coverage with a low-coverage rule; lazy arena (25x faster); `--all --jobs N`; the whole image
+     non-executable while judging; a guard page and stack wipe so a misaligned original cannot kill the judge.)
+     Still open: tail jumps through a vtable (the vf3 family) stay INCONCLUSIVE with 0 clean cases; steering the
+     worlds towards unreached blocks; comparing buffers passed to callees by pointer; the judge-process deaths
+     listed in the last --all run.
    - **More realistic random worlds**, to turn the ~265 INCONCLUSIVE ports into real verdicts. INCONCLUSIVE means
      that over 80% of the random cases crash on both sides before doing much, so most of the function goes untested.
      Ideas:
