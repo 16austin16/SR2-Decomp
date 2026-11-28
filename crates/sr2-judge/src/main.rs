@@ -20,6 +20,7 @@ mod exec;
 mod hookva;
 mod image;
 mod judge;
+mod repair;
 mod sha;
 mod stubs;
 mod sys;
@@ -36,6 +37,9 @@ fn usage() -> ! {
 }
 
 fn main() {
+    if std::env::var("SR2J_NOTLS").is_ok() {
+        exec::NO_TLS.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         usage();
@@ -98,6 +102,7 @@ fn parent(args: &[String]) -> u32 {
         (rows, total)
     };
     rows.sort_by_key(|r| r.idx);
+    rows.dedup_by_key(|r| r.idx);
     summary(&rows, total);
     0
 }
@@ -153,6 +158,15 @@ fn run_all(base_args: String, mut start: usize) -> (Vec<Row>, usize) {
                     note: format!("the judge process died with exit code {code:#x}: the port or its original aborted the process"),
                 });
                 start = idx + 1;
+            }
+            None if last_row.is_some() => {
+                // It died between ports (after its last row): carry on after that row.
+                start = last_row.unwrap() + 1;
+                start_failures += 1;
+                if start_failures > 20 {
+                    println!("the judge child keeps dying between ports (exit code {code:#x}); stopping");
+                    break;
+                }
             }
             None if start_failures < 5 => {
                 // The system could not start the child (e.g. 0xc0000142): try again.

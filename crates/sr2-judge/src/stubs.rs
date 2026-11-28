@@ -11,7 +11,7 @@ use crate::sys;
 pub const STUB_BASE: usize = 0x3A00_0000;
 pub const STUB_SLOT: usize = 32;
 pub const MAX_STUBS: usize = 2048;
-pub const LOG_CAP: usize = 1024;
+pub const LOG_CAP: usize = 4096;
 pub const NSTACK: usize = 16;
 /// A page every dword of which points at the indirect-call stub. The world hands out pointers into it
 /// as object vtables, so `call [vtbl+N]` lands in a recording stub instead of faulting.
@@ -31,9 +31,11 @@ pub struct CallRec {
     pub stack: [u32; NSTACK],
     /// Bytes this call site pops (indirect calls of the original; u16::MAX = not a known site).
     pub pop: u16,
+    /// The return address the call left (the run's exit for a tail jump).
+    pub ret: u32,
 }
 
-const EMPTY_REC: CallRec = CallRec { id: 0, regs: [0; 8], depth: 0, stack: [0; NSTACK], pop: u16::MAX };
+const EMPTY_REC: CallRec = CallRec { id: 0, regs: [0; 8], depth: 0, stack: [0; NSTACK], pop: u16::MAX, ret: 0 };
 
 #[derive(Clone, Copy, Default)]
 pub struct StubInfo {
@@ -66,6 +68,31 @@ pub static mut POISON_N: usize = 0;
 pub static mut FRET: [f64; MAX_STUBS] = [0.0; MAX_STUBS];
 pub static mut FRET32: [f32; MAX_STUBS] = [0.0; MAX_STUBS];
 pub static mut SEED: u64 = 0;
+/// The pops of the original's calls, by position, for the port's run that follows it.
+pub static mut ORIG_POP: [u16; LOG_CAP] = [u16::MAX; LOG_CAP];
+pub static mut ORIG_POP_N: usize = 0;
+pub static mut PORT_RUN: bool = false;
+
+pub fn set_orig_pops(calls: &[CallRec]) {
+    unsafe {
+        let n = calls.len().min(LOG_CAP);
+        for k in 0..n {
+            ORIG_POP[k] = calls[k].pop;
+        }
+        ORIG_POP_N = n;
+    }
+}
+/// Repaired callee results: (call sequence number, EAX).
+pub static mut RET_OV: [(u32, u32); 64] = [(0, 0); 64];
+pub static mut RET_OV_N: usize = 0;
+
+pub fn set_ret_overrides(v: &[(u32, u32)]) {
+    unsafe {
+        let n = v.len().min(64);
+        RET_OV[..n].copy_from_slice(&v[..n]);
+        RET_OV_N = n;
+    }
+}
 pub static mut SEQ: u32 = 0;
 pub static mut ARENA_LO: u32 = 0;
 pub static mut ARENA_LEN: u32 = 0;
@@ -135,7 +162,10 @@ pub extern "C" fn record(frame: *mut u32) -> u32 {
             // call helpers restore ESP themselves.
             let ret = *frame.add(11);
             let site = IND_SITES[..IND_N].iter().find(|s| s.0 == ret);
-            let pop = site.map_or(0, |s| s.1);
+            // On the port's run an unknown site pops what the original's call at the same position popped: a
+            // helper that leaves the cleanup to the callee (a virtual method pops its own arguments) needs it.
+            let fallback = if PORT_RUN && LOG_N < ORIG_POP_N && ORIG_POP[LOG_N] != u16::MAX { ORIG_POP[LOG_N] } else { 0 };
+            let pop = site.map_or(fallback, |s| s.1);
             if let Some(s) = site {
                 site_pop = s.1;
             }
@@ -146,6 +176,7 @@ pub extern "C" fn record(frame: *mut u32) -> u32 {
         LOG_N += 1;
         rec.id = id as u32;
         rec.pop = site_pop;
+        rec.ret = *frame.add(11);
         for k in 0..8 {
             rec.regs[k] = *frame.add(7 - k);
         }
@@ -162,6 +193,11 @@ pub extern "C" fn record(frame: *mut u32) -> u32 {
         let r = |salt: u64| splitmix(SEED ^ ((seq as u64) << 24) ^ salt);
         if info.clobber & 1 != 0 {
             *frame.add(7) = mixed(r(1));
+            for k in 0..RET_OV_N {
+                if RET_OV[k].0 == seq {
+                    *frame.add(7) = RET_OV[k].1;
+                }
+            }
         }
         if info.clobber & 2 != 0 {
             let v = (r(2) >> 16) as u32 | 0x8100_0000;

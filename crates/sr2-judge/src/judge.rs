@@ -7,6 +7,7 @@ use crate::analysis::{self, Analyzer, FnInfo, REG_NAMES};
 use crate::exec::{self, RunResult};
 use crate::image::{self, Image, PAGE};
 use crate::stubs::{self, splitmix};
+use crate::repair;
 use crate::sys;
 use crate::world::{self, ARENA_BASE, ARENA_SIZE};
 
@@ -54,6 +55,10 @@ pub struct Verdict {
     pub kinds: Vec<&'static str>,
     /// (blocks reached in clean cases, blocks in the body).
     pub covered: (u32, u32),
+    /// Cases whose world was repaired after both runs crashed.
+    pub repaired: u32,
+    /// Crashing worlds a rescue search turned into clean ones.
+    pub rescued: u32,
 }
 
 fn kinds_of(diffs: &[String]) -> Vec<&'static str> {
@@ -131,7 +136,7 @@ fn pristine_arena_page(seed: u64, i: usize) -> Vec<u8> {
 fn fault_name(f: (u32, u32)) -> String {
     match f.0 {
         sys::HANG => "hang (over the time limit)".to_string(),
-        sys::STUB_FLOOD => "over 1024 callee calls".to_string(),
+        sys::STUB_FLOOD => "over 4096 callee calls".to_string(),
         sys::PANIC => format!("panic: {}", sys::PANIC_MSG.lock().map(|m| m.clone()).unwrap_or_default()),
         0xC000_0005 => format!("access violation at {:#x} (data {:#x})", f.1, sys::FAULT_DATA.load(std::sync::atomic::Ordering::SeqCst)),
         c => format!("exception {c:#x} at {:#x}", f.1),
@@ -186,7 +191,10 @@ fn compare(a: &RunResult, b: &RunResult, info: &FnInfo) -> Vec<String> {
             d.push(format!("{}: original {:#010x}, port {:#010x}", REG_NAMES[i], a.regs[i], b.regs[i]));
         }
     }
-    if a.esp != b.esp {
+    // A run that ended in a tail jump: its ESP is whatever the unknown callee would pop.
+    let exit = exec::after_call as *const () as usize as u32;
+    let tail = a.calls.last().is_some_and(|c| c.ret == exit);
+    if a.esp != b.esp && !tail {
         d.push(format!("esp after return: original {:#x}, port {:#x}", a.esp, b.esp));
     }
     if a.x87_depth != b.x87_depth {
@@ -223,7 +231,13 @@ fn compare(a: &RunResult, b: &RunResult, info: &FnInfo) -> Vec<String> {
                 why.push(format!("x87 depth {} vs {}", x.depth, y.depth));
             }
             // An indirect call compares the dwords its own site pops (the original's site), not the largest site's.
-            let n = if c.indirect && x.pop != u16::MAX { x.pop as usize / 4 } else { c.nargs };
+            let n = if c.indirect && x.ret == exit {
+                0 // a tail jump: the argument slots it rewrote are compared as the stack above the return address
+            } else if c.indirect && x.pop != u16::MAX {
+                x.pop as usize / 4
+            } else {
+                c.nargs
+            };
             for k in 0..n.min(stubs::NSTACK) {
                 if !same_arg(x.stack[k], y.stack[k]) {
                     why.push(format!("stack arg {k} {:#x} vs {:#x}", x.stack[k], y.stack[k]));
@@ -269,19 +283,21 @@ fn diff_bytes(label: &str, base: usize, a: &[u8], b: &[u8], out: &mut Vec<String
     }
 }
 
-enum CaseResult {
+pub(crate) enum CaseResult {
     BothFault,
     Same,
     Differ(Vec<String>),
 }
 
-fn run_case(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, verbose: bool, cover: Option<&mut Vec<bool>>) -> CaseResult {
+pub(crate) fn run_case(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, verbose: bool, w: &world::World) -> CaseResult {
     if verbose {
         // Printed before the runs, so a case that kills the judge can be found.
         println!("    seed {seed:#x} starts");
     }
     let mut t = std::time::Instant::now();
-    let w = lua_world(seed, info, e);
+    if w.lua {
+        world::fill_lua(seed);
+    }
     world::fill_arena(seed);
     prof(0, &mut t);
     stubs::reset_vtables(&info.indirect_sites);
@@ -292,7 +308,7 @@ fn run_case(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, verbose: bool
     image::reset_watch();
     prof(2, &mut t);
     sys::ORIGINAL.store(true, std::sync::atomic::Ordering::SeqCst);
-    let a = exec::run(e.addr, &w, seed);
+    let a = exec::run(e.addr, w, seed);
     sys::ORIGINAL.store(false, std::sync::atomic::Ordering::SeqCst);
     prof(3, &mut t);
     let dirty_a = image::dirty_pages();
@@ -317,7 +333,10 @@ fn run_case(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, verbose: bool
     }
     image::reset_watch();
     prof(1, &mut t);
-    let b = exec::run(e.thunk, &w, seed);
+    stubs::set_orig_pops(&a.calls);
+    unsafe { stubs::PORT_RUN = true };
+    let b = exec::run(e.thunk, w, seed);
+    unsafe { stubs::PORT_RUN = false };
     prof(3, &mut t);
     let dirty_b = image::dirty_pages();
     prof(2, &mut t);
@@ -358,7 +377,17 @@ fn run_case(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, verbose: bool
         ipages.dedup();
         for i in ipages {
             let pa = arena_a.iter().find(|(k, _)| *k == i).map(|(_, v)| v.clone()).unwrap_or_else(|| pristine_arena_page(seed, i));
-            let pb = if touched_b.contains(&i) { arena_page(i).to_vec() } else { pristine_arena_page(seed, i) };
+            let mut pb = if touched_b.contains(&i) { arena_page(i).to_vec() } else { pristine_arena_page(seed, i) };
+            // The fake TLS block: the port's own Rust thread-locals live there too (same TLS slot as the game's),
+            // so only the words the original changed are compared.
+            if ARENA_BASE + i * world::PAGE == exec::TLS_BLOCK {
+                let p0 = pristine_arena_page(seed, i);
+                for k in (0..pb.len()).step_by(4) {
+                    if pa[k..k + 4] == p0[k..k + 4] {
+                        pb[k..k + 4].copy_from_slice(&pa[k..k + 4]);
+                    }
+                }
+            }
             if pa != pb {
                 diff_bytes("arena", ARENA_BASE + i * world::PAGE, &pa, &pb, &mut d);
             }
@@ -402,27 +431,35 @@ fn run_case(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, verbose: bool
     }
     image::reset_watch();
     prof(4, &mut t);
-    // Coverage comes from a third, traced run of the original on the same world, only for cases that matched:
-    // the trap flag's exception frames land on the test stack and would change what the compared runs see in
-    // uninitialised locals.
-    if let (Some(c), CaseResult::Same) = (cover, &result) {
-        unsafe { sys::HIT = [false; 4096] };
-        sys::TRACE.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = run_original(env, e, info, seed);
-        sys::TRACE.store(false, std::sync::atomic::Ordering::SeqCst);
-        let hits: Vec<bool> = unsafe { sys::HIT[..info.blocks.len().min(4096)].to_vec() };
-        for (k, h) in hits.iter().enumerate() {
-            if *h {
-                c[k] = true;
-            }
+    result
+}
+
+/// Coverage comes from a third, traced run of the original on the same world, only for cases that matched: the trap
+/// flag's exception frames land on the test stack and would change what the compared runs see in uninitialised locals.
+pub(crate) fn cover_pass(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, w: &world::World, c: &mut [bool]) {
+    unsafe { sys::HIT = [false; 4096] };
+    sys::TRACE.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = run_world(env, e, info, seed, w);
+    sys::TRACE.store(false, std::sync::atomic::Ordering::SeqCst);
+    let hits: Vec<bool> = unsafe { sys::HIT[..info.blocks.len().min(4096)].to_vec() };
+    for (k, h) in hits.iter().enumerate() {
+        if *h && k < c.len() {
+            c[k] = true;
         }
     }
-    result
 }
 
 /// Run only the original bytes on `seed`'s world (arena from `arena`), then put memory back.
 fn run_original(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64) -> RunResult {
     let w = lua_world(seed, info, e);
+    run_world(env, e, info, seed, &w)
+}
+
+/// Run only the original bytes on world `w`, then put memory back.
+pub(crate) fn run_world(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, w: &world::World) -> RunResult {
+    if w.lua {
+        world::fill_lua(seed);
+    }
     world::fill_arena(seed);
     stubs::reset_vtables(&info.indirect_sites);
     for (a, b) in &w.globals {
@@ -430,7 +467,7 @@ fn run_original(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64) -> RunRes
     }
     image::reset_watch();
     sys::ORIGINAL.store(true, std::sync::atomic::Ordering::SeqCst);
-    let r = exec::run(e.addr, &w, seed);
+    let r = exec::run(e.addr, w, seed);
     sys::ORIGINAL.store(false, std::sync::atomic::Ordering::SeqCst);
     for p in image::dirty_pages() {
         env.img.restore_page(p);
@@ -566,7 +603,7 @@ fn calibrate(env: &mut Env, e: &RegEntry, info: &mut FnInfo, o: &Opts) -> String
 }
 
 pub fn judge(env: &mut Env, e: &RegEntry, o: &Opts) -> Verdict {
-    let mut v = Verdict { status: Status::Error, cases: 0, ok: 0, both_fault: 0, diffs: Vec::new(), note: String::new(), kinds: Vec::new(), covered: (0, 0) };
+    let mut v = Verdict { status: Status::Error, cases: 0, ok: 0, both_fault: 0, diffs: Vec::new(), note: String::new(), kinds: Vec::new(), covered: (0, 0), repaired: 0, rescued: 0 };
     let len = e.body.len();
     if len < 5 || !image::in_image(e.addr) || !image::in_image(e.addr + len - 1) {
         v.note = "bad address or body".into();
@@ -576,7 +613,18 @@ pub fn judge(env: &mut Env, e: &RegEntry, o: &Opts) -> Verdict {
         v.note = "the pinned body differs from the exe's bytes".into();
         return v;
     }
+    // The pinned body must hold the whole function: no instruction reachable from the entry may run on past its end.
+    if let Some(at) = runs_off_end(e.addr, &e.body) {
+        v.note = format!("the pinned body ({len} bytes) ends inside the function: the instruction at {at:#x} runs on past {:#x}", e.addr + len);
+        return v;
+    }
     let mut info = env.an.analyze(&env.img, e.addr, &e.body);
+    exec::USE_TLS.store(reads_tls(e.addr, &e.body), std::sync::atomic::Ordering::Relaxed);
+    if o.verbose {
+        for c in &info.callees {
+            println!("    callee {:#x} ret_n {} nargs {} indirect {} import {} jmp {}", c.target, c.ret_n, c.nargs, c.indirect, c.import, c.via_jmp);
+        }
+    }
     // The callee patches must not touch each other or the body.
     let mut targets: Vec<usize> = info.callees.iter().filter(|c| !c.indirect).map(|c| c.target).collect();
     targets.sort_unstable();
@@ -603,6 +651,7 @@ pub fn judge(env: &mut Env, e: &RegEntry, o: &Opts) -> Verdict {
         exec_pages.push(t & !(PAGE - 1));
         exec_pages.push((t + 4) & !(PAGE - 1));
     }
+    exec_pages.push(analysis::CHKSTK & !(PAGE - 1));
     exec_pages.sort_unstable();
     exec_pages.dedup();
     sys::protect_text(&exec_pages, false);
@@ -624,6 +673,9 @@ pub fn judge(env: &mut Env, e: &RegEntry, o: &Opts) -> Verdict {
         sys::TRACE_HI = (e.addr + len) as u32;
     }
     let no_trace = std::env::var("SR2J_NOTRACE").is_ok();
+    let no_repair = std::env::var("SR2J_NOREPAIR").is_ok();
+    let mut pool: Vec<(u64, world::World)> = Vec::new();
+    let mut rescues = 0u32;
     const MIN_CLEAN: u32 = 40;
     const INC_CLEAN: u32 = 20;
     let t0 = std::time::Instant::now();
@@ -635,8 +687,29 @@ pub fn judge(env: &mut Env, e: &RegEntry, o: &Opts) -> Verdict {
         let seed = splitmix(o.seed ^ (e.addr as u64).wrapping_mul(0x9E37_79B9) ^ ((case as u64) << 40));
         v.cases += 1;
         // Coverage: the first 400 cases trace the original; blocks count once a clean case reached them.
-        let cov = if case < 400 && !info.blocks.is_empty() && !no_trace { Some(&mut covered) } else { None };
-        match run_case(env, e, &info, seed, o.verbose, cov) {
+        let want_cov = case < 400 && !info.blocks.is_empty() && !no_trace;
+        let mut w = lua_world(seed, &info, e);
+        let mut res = run_case(env, e, &info, seed, o.verbose, &w);
+        // Both crashed: repair the world (valid pointers where the original's crash came from) and run it again.
+        if matches!(res, CaseResult::BothFault) && !no_repair && repair::repair(env, e, &info, seed, &mut w) > 0 {
+            v.repaired += 1;
+            res = run_case(env, e, &info, seed, o.verbose, &w);
+        }
+        // Still crashing on both sides and too few clean cases: search for a world that gets through.
+        if matches!(res, CaseResult::BothFault) && !no_repair && v.ok < MIN_CLEAN && rescues < 24 && t0.elapsed().as_secs() < 20 {
+            rescues += 1;
+            if let Some(r) = repair::rescue(env, e, &info, seed, &mut w, 48) {
+                v.rescued += 1;
+                res = r;
+            }
+        }
+        if want_cov && matches!(res, CaseResult::Same) {
+            cover_pass(env, e, &info, seed, &w, &mut covered);
+        }
+        if matches!(res, CaseResult::Same) && pool.len() < 32 {
+            pool.push((seed, w.clone()));
+        }
+        match res {
             CaseResult::BothFault => v.both_fault += 1,
             CaseResult::Same => v.ok += 1,
             CaseResult::Differ(d) => {
@@ -649,10 +722,28 @@ pub fn judge(env: &mut Env, e: &RegEntry, o: &Opts) -> Verdict {
             }
         }
     }
+    // Steering: clean worlds mutated one read location at a time towards the blocks no clean case reached.
+    // Too few clean cases: clean worlds from steering count too (each is a mutated clean world, fully compared).
+    let need = INC_CLEAN.saturating_sub(v.ok);
+    let mut steered_clean = 0;
+    if v.status == Status::Pass && !no_trace && !pool.is_empty() && (covered.iter().any(|c| !*c) || need > 0) && std::env::var("SR2J_NOSTEER").is_err() {
+        let st = repair::steer(env, e, &info, &mut pool, &mut covered, need);
+        steered_clean = st.clean;
+        if let Some((seed, d)) = st.fail {
+            v.status = Status::Fail;
+            v.diffs = std::iter::once(format!("a steered world of seed {seed:#x} (a mutated clean case)")).chain(d).collect();
+            v.kinds = kinds_of(&v.diffs);
+        }
+        if st.tries > 0 {
+            notes.push(format!("steering: {} tries, {} reached new blocks", st.tries, st.gained));
+        }
+    }
     sys::protect_text(&exec_pages, true);
     stubs::remove(&mut env.img, &saved);
     image::reset_watch();
-    if v.status == Status::Pass && v.ok < INC_CLEAN {
+    if v.status == Status::Pass && v.ok < INC_CLEAN && v.ok + steered_clean >= INC_CLEAN {
+        notes.push(format!("{} clean cases plus {steered_clean} clean steered worlds", v.ok));
+    } else if v.status == Status::Pass && v.ok < INC_CLEAN {
         v.status = Status::Inconclusive;
         notes.push(format!(
             "only {} of {} cases ran without faulting ({:.0}% fault rate, both sides; {INC_CLEAN} needed)",
@@ -660,6 +751,12 @@ pub fn judge(env: &mut Env, e: &RegEntry, o: &Opts) -> Verdict {
             v.cases,
             100.0 * v.both_fault as f64 / v.cases.max(1) as f64
         ));
+    }
+    if v.repaired > 0 {
+        notes.push(format!("{} crashing worlds repaired", v.repaired));
+    }
+    if v.rescued > 0 {
+        notes.push(format!("{} crashing worlds rescued by search", v.rescued));
     }
     let nb = covered.len();
     let nc = covered.iter().filter(|x| **x).count();
@@ -683,4 +780,62 @@ pub fn judge(env: &mut Env, e: &RegEntry, o: &Opts) -> Verdict {
         println!("prof ms: world {} arena-copies {} write-watch {} runs {} compare+restore {}", p[0], p[1], p[2], p[3], p[4]);
     }
     v
+}
+
+/// The first instruction reachable from the entry (following branches inside the body) that runs on past the end of
+/// the body: it falls through the end, or is cut off by it.
+fn runs_off_end(addr: usize, body: &[u8]) -> Option<usize> {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl as F, Instruction, OpKind};
+    let end = addr + body.len();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut work = vec![addr];
+    while let Some(mut ip) = work.pop() {
+        loop {
+            if ip < addr || ip >= end || !seen.insert(ip) {
+                break;
+            }
+            let mut d = Decoder::with_ip(32, &body[ip - addr..], ip as u64, DecoderOptions::NONE);
+            let mut ins = Instruction::default();
+            d.decode_out(&mut ins);
+            if ins.is_invalid() || ins.next_ip() as usize > end {
+                return Some(ip);
+            }
+            let next = ins.next_ip() as usize;
+            let br = |ins: &Instruction| (ins.op0_kind() == OpKind::NearBranch32).then(|| ins.near_branch_target() as usize);
+            match ins.flow_control() {
+                F::Return | F::IndirectBranch | F::Interrupt | F::Exception => break,
+                F::UnconditionalBranch => {
+                    if let Some(t) = br(&ins) {
+                        work.push(t);
+                    }
+                    break;
+                }
+                F::ConditionalBranch => {
+                    if let Some(t) = br(&ins) {
+                        work.push(t);
+                    }
+                }
+                _ => {}
+            }
+            if ins.mnemonic() == iced_x86::Mnemonic::Int3 || ins.mnemonic() == iced_x86::Mnemonic::Ud2 {
+                break;
+            }
+            if next == end {
+                // A call as the last instruction is a call to a function that does not return.
+                if ins.flow_control() == F::Call {
+                    break;
+                }
+                return Some(ip);
+            }
+            ip = next;
+        }
+    }
+    None
+}
+
+/// Whether the body reads the thread's TLS array (`mov reg, fs:[0x2C]`).
+fn reads_tls(addr: usize, body: &[u8]) -> bool {
+    use iced_x86::{Decoder, DecoderOptions, Register};
+    let mut d = Decoder::with_ip(32, body, addr as u64, DecoderOptions::NONE);
+    d.iter().any(|i| i.memory_segment() == Register::FS && i.memory_base() == Register::None && i.memory_displacement32() == 0x2C)
 }

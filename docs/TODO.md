@@ -33,6 +33,19 @@ The work agreed for later, in rough priority order. Done items move to the commi
      Still open: tail jumps through a vtable (the vf3 family) stay INCONCLUSIVE with 0 clean cases; steering the
      worlds towards unreached blocks; comparing buffers passed to callees by pointer; the judge-process deaths
      listed in the last --all run.
+   - (Done 2026-11-28, judge v3: tail jumps; crash repair; rescue search; comparison-guided steering whose clean
+     worlds count as cases; fake TLS for `fs:[0x2C]` readers; `_chkstk` runs for real; port vtable calls pop like
+     the original's; 4096 calls per run; truncated pinned bodies are an ERROR; a worker dying between ports no
+     longer reruns its tail. All ports at 200 cases: PASS 4791, FAIL 716, INCONCLUSIVE 32, ERROR 18, from
+     4659 / 600 / 297 / 1.)
+     Still open:
+     - 18 ERRORs: committed ports whose pinned body stops inside the function (the vint_object_factory free
+       family 0xB9CCD0.., page_mempool 0xC1CF50 / 0xC1D050, 0x567110, 0x7EF120, 0x7FE5A0, 0xAD4DB0); pin the full
+       body and re-judge.
+     - 32 INCONCLUSIVE: mostly low coverage where one-location steering cannot reach a path (multi-step
+       conditions, loops over tables); weather_update, net_pool_find_by_id_c and mission_restart_from_checkpoint
+       still never run clean.
+     - luafn_is_signed_in (round 10): ECX after the cookie-check stub differs between the original and the port.
    - **More realistic random worlds**, to turn the ~265 INCONCLUSIVE ports into real verdicts. INCONCLUSIVE means
      that over 80% of the random cases crash on both sides before doing much, so most of the function goes untested.
      Ideas:

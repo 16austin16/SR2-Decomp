@@ -49,6 +49,15 @@ static mut CTX: Ctx = Ctx {
     fx: [0; 512],
 };
 static mut HOST_ESP: u32 = 0;
+/// The fake TLS array the game's code sees during a run (see `run`).
+pub const TLS_BLOCK: usize = crate::world::ARENA_BASE + crate::world::ARENA_SIZE - crate::world::PAGE;
+static FAKE_TLS: [u32; 64] = [TLS_BLOCK as u32; 64];
+/// The thread's real TLS array while a run has the fake one in place (0 otherwise).
+pub static mut REAL_TLS: u32 = 0;
+pub static NO_TLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set per function: its body reads the TLS array (`fs:[0x2C]`). Only then does a run get the fake one, since the
+/// port's own Rust code would otherwise write its thread-locals into the fake block.
+pub static USE_TLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const O_IN: usize = offset_of!(Ctx, regs_in);
 const O_EFL: usize = offset_of!(Ctx, efl_in);
@@ -178,10 +187,18 @@ pub unsafe extern "C" fn stub_common() {
         "movups [esp + 80], xmm5",
         "movups [esp + 96], xmm6",
         "movups [esp + 112], xmm7",
-        "lea eax, [esp + 144]",
+        // The judge's own code runs on the real TLS array (the run has the game's fake one in place).
+        "push dword ptr fs:[0x2c]",
+        "mov ecx, dword ptr [{real_tls}]",
+        "test ecx, ecx",
+        "jz 3f",
+        "mov dword ptr fs:[0x2c], ecx",
+        "3:",
+        "lea eax, [esp + 148]",
         "push eax",
         "call {record}",
         "add esp, 4",
+        "pop dword ptr fs:[0x2c]",
         "test eax, eax",
         "jnz 2f",
         "movups xmm0, [esp]",
@@ -224,6 +241,7 @@ pub unsafe extern "C" fn stub_common() {
         "ret",
         "2:",
         "jmp {fault}",
+        real_tls = sym REAL_TLS,
         record = sym stubs::record,
         fault = sym fault_exit,
         trace = sym sys::TRACE,
@@ -277,11 +295,27 @@ pub fn run(target: usize, w: &World, seed: u64) -> RunResult {
             VirtualProtect((STACK_BASE + 0x4000) as *const _, 0x1000, PAGE_READWRITE | PAGE_GUARD, &mut old);
         }
         stubs::reset_run(seed);
+        stubs::set_ret_overrides(&w.ret_ov);
+        for &(a, v) in &w.overlay {
+            *(a as *mut u32) = v;
+        }
         sys::FAULT_CODE.store(0, Ordering::SeqCst);
         sys::FAULT_ADDR.store(0, Ordering::SeqCst);
         sys::mark_run_start();
         sys::IN_CASE.store(true, Ordering::SeqCst);
+        // The game's thread-local storage: fs:[0x2c] points at a fake TLS array whose slots all lead to the last
+        // arena page (filled from the seed like the rest of the arena), for the length of the run only.
+        let teb: u32;
+        std::arch::asm!("mov {}, fs:[0x18]", out(reg) teb);
+        let tls_slot = (teb + 0x2C) as *mut u32;
+        let real_tls = *tls_slot;
+        if USE_TLS.load(Ordering::Relaxed) && !NO_TLS.load(Ordering::Relaxed) {
+            REAL_TLS = real_tls;
+            *tls_slot = (&raw const FAKE_TLS) as u32;
+        }
         let faulted = run_raw();
+        *tls_slot = real_tls;
+        REAL_TLS = 0;
         sys::IN_CASE.store(false, Ordering::SeqCst);
         let mut r = RunResult {
             fault: None,

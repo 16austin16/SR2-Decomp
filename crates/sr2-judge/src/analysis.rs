@@ -58,6 +58,10 @@ pub struct Callee {
     pub push_bound: u16,
 }
 
+/// The stack probe (`_chkstk` / `_alloca_probe`): a function with a big frame calls it with the size in EAX and it
+/// moves ESP down. It is not stubbed; the original runs it.
+pub const CHKSTK: usize = 0x00CA_0820;
+
 #[derive(Default, Debug)]
 pub struct FnInfo {
     pub callees: Vec<Callee>,
@@ -71,6 +75,8 @@ pub struct FnInfo {
     pub site_push_bound: Vec<u16>,
     /// How many of those call through the import table.
     pub import_calls: usize,
+    /// Tail jumps out through a register or memory operand (also in `indirect_sites`).
+    pub tail_jumps: usize,
     /// Basic-block leaders of the body (sorted): the entry, every branch target inside it, and every
     /// instruction after a branch, call-free exit or return.
     pub blocks: Vec<u32>,
@@ -495,6 +501,18 @@ impl Analyzer {
                     let n = if ins.op_count() == 1 { ins.immediate16() as u32 } else { 0 };
                     *own_rets.entry(n).or_default() += 1;
                 }
+                FlowControl::IndirectBranch
+                    if (ins.op0_kind() == OpKind::Register
+                        || (ins.op0_kind() == OpKind::Memory && ins.memory_index() == Register::None)) =>
+                {
+                    // A tail jump through a register, a vtable slot or an import: the callee returns straight to
+                    // our caller. It goes to the indirect stub, which returns to the run's exit; the stack the
+                    // callee would pop cannot be known, so runs that end here skip the ESP check (judge.rs).
+                    info.indirect_calls += 1;
+                    info.indirect_sites.push((crate::exec::after_call as *const () as usize as u32, 0));
+                    info.site_push_bound.push(0);
+                    info.tail_jumps += 1;
+                }
                 FlowControl::IndirectCall => {
                     info.indirect_calls += 1;
                     // Stack cleanup: a cdecl site cleans up after the call; otherwise the callee pops what was
@@ -603,6 +621,9 @@ impl Analyzer {
         info.own_ret_n = own_rets.iter().max_by_key(|&(n, c)| (*c, std::cmp::Reverse(*n))).map(|(n, _)| *n).unwrap_or(0);
         info.globals = globals.into_iter().take(96).collect();
         for (t, e) in ext {
+            if t == CHKSTK {
+                continue; // runs for real: it only moves ESP down and touches the stack pages
+            }
             let s = self.summarize(img, t, 0);
             let ov = self.overrides.get(&t).cloned().unwrap_or_default();
             let ret_n = ov.ret_n.unwrap_or(s.ret_n);

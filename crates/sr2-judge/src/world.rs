@@ -25,6 +25,7 @@ impl Rng {
 
 const SPECIAL_F32: [f32; 12] = [0.0, -0.0, 1.0, -1.0, 0.5, 100.0, -100.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e-30, 3.0e9];
 
+#[derive(Clone)]
 pub struct World {
     pub regs: [u32; 8],
     pub stack: [u32; STACK_ARGS],
@@ -33,6 +34,10 @@ pub struct World {
     pub globals: Vec<(usize, Vec<u8>)>,
     /// A script binding: stack argument 0 is the well-formed lua_State at LUA_BASE.
     pub lua: bool,
+    /// Repairs: dwords written into the arena / Lua region before each run.
+    pub overlay: Vec<(usize, u32)>,
+    /// Repairs: (stub call sequence number, EAX it returns).
+    pub ret_ov: Vec<(u32, u32)>,
 }
 
 // ---- a Lua 5.1 state for the script bindings (luafn_*) ------------------------------------------------
@@ -290,5 +295,5 @@ pub fn make(seed: u64, info: &FnInfo) -> World {
         stubs::ARENA_LO = ARENA_BASE as u32;
         stubs::ARENA_LEN = ARENA_SIZE as u32;
     }
-    World { regs, stack, xmm, globals, lua: false }
+    World { regs, stack, xmm, globals, lua: false, overlay: Vec::new(), ret_ov: Vec::new() }
 }

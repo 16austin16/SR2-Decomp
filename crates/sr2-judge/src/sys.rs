@@ -140,6 +140,12 @@ pub static mut LEADERS: Vec<u32> = Vec::new();
 pub static mut HIT: [bool; 4096] = [false; 4096];
 pub static mut STEPS: u32 = 0;
 pub const MAX_STEPS: u32 = 20_000;
+/// Repair runs log every traced step: [eip, eax, ecx, edx, ebx, esp, ebp, esi, edi] before the instruction.
+pub static FULL_LOG: AtomicBool = AtomicBool::new(false);
+pub static mut STEP_LOG: [[u32; 9]; 8192] = [[0; 9]; 8192];
+pub static mut STEP_N: usize = 0;
+/// The registers of the last fault (eax..edi).
+pub static mut FAULT_REGS: [u32; 8] = [0; 8];
 /// The judge's own module (its code never runs traced).
 static HOST_LO: AtomicU32 = AtomicU32::new(0);
 static HOST_HI: AtomicU32 = AtomicU32::new(0);
@@ -175,14 +181,43 @@ fn is_fault(code: u32) -> bool {
     )
 }
 
+pub static VEH_DBG: AtomicBool = AtomicBool::new(false);
+
+/// The handler runs on the thread's real TLS array: a run has the game's fake one in place (exec::run).
 unsafe extern "system" fn veh(ep: *mut EXCEPTION_POINTERS) -> i32 {
+    unsafe {
+        let teb: u32;
+        std::arch::asm!("mov {}, fs:[0x18]", out(reg) teb);
+        let slot = (teb + 0x2C) as *mut u32;
+        let was = *slot;
+        let real = crate::exec::REAL_TLS;
+        if real != 0 {
+            *slot = real;
+        }
+        let r = veh_inner(ep);
+        *slot = was;
+        r
+    }
+}
+
+unsafe fn veh_inner(ep: *mut EXCEPTION_POINTERS) -> i32 {
     unsafe {
         let rec = (*ep).ExceptionRecord;
         let code = (*rec).ExceptionCode as u32;
+        if VEH_DBG.load(Ordering::Relaxed) && code != 0x8000_0004 {
+            let c = &*(*ep).ContextRecord;
+            let d = if (*rec).NumberParameters >= 2 { (*rec).ExceptionInformation[1] } else { 0 };
+            println!("      veh: {code:#x} at {:#x} data {d:#x} esp {:#x} in_case {}", c.Eip, c.Esp, IN_CASE.load(Ordering::Relaxed));
+        }
         // Tracing for coverage: record block leaders, keep the trap flag on, stop after MAX_STEPS.
         if code == 0x8000_0004 && TRACE.load(Ordering::Relaxed) && IN_CASE.load(Ordering::Relaxed) {
             let c = &mut *(*ep).ContextRecord;
             let eip = c.Eip;
+            let host0 = eip >= HOST_LO.load(Ordering::Relaxed) && eip < HOST_HI.load(Ordering::Relaxed);
+            if FULL_LOG.load(Ordering::Relaxed) && !host0 && STEP_N < 8192 {
+                STEP_LOG[STEP_N] = [eip, c.Eax, c.Ecx, c.Edx, c.Ebx, c.Esp, c.Ebp, c.Esi, c.Edi];
+                STEP_N += 1;
+            }
             if eip >= TRACE_LO && eip < TRACE_HI {
                 let l = &*(&raw const LEADERS);
                 if let Ok(k) = l.binary_search(&eip) {
@@ -234,6 +269,10 @@ unsafe extern "system" fn veh(ep: *mut EXCEPTION_POINTERS) -> i32 {
         }
         FAULT_CODE.store(code, Ordering::SeqCst);
         FAULT_ADDR.store((*rec).ExceptionAddress as u32, Ordering::SeqCst);
+        {
+            let c = &*(*ep).ContextRecord;
+            FAULT_REGS = [c.Eax, c.Ecx, c.Edx, c.Ebx, c.Esp, c.Ebp, c.Esi, c.Edi];
+        }
         if code == 0xC000_0005 && (*rec).NumberParameters >= 2 {
             FAULT_DATA.store((*rec).ExceptionInformation[1] as u32, Ordering::SeqCst);
         }

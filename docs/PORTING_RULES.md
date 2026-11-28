@@ -85,15 +85,35 @@ Where things are:
     0-5 typed arguments, a CallInfo); its memory is compared like the arena.
   - The arena is filled lazily per page from (seed, page), about 25x faster; `--all --jobs 8` judges every port
     in parallel (about 20 minutes for all of them at 200 cases).
+- Since 2026-11-28 (judge v3, towards zero INCONCLUSIVE):
+  - The pinned body must hold the whole function: if an instruction reachable from the entry runs on past the end
+    of the body (a body cut short), the verdict is ERROR with the address. Pin the full function, up to its last
+    `ret` / `jmp`.
+  - Tail jumps (`jmp reg` / `jmp [mem]` out of the function) go to the indirect stub and count as exits.
+  - Repair: when both sides crash, the judge traces the original, finds where the bad pointer came from (an input
+    register, a stack argument, a callee result, a global or an arena word) and puts a valid pointer there (or
+    the indirect stub, for a call through garbage), then runs the case again. Up to 64 repairs per case.
+  - Rescue: a world that still crashes on both sides is searched (flipping the comparisons the original made on it,
+    then repairing) until one gets through.
+  - Steering: clean worlds are mutated one read location at a time (half the tries set one side of a `cmp` / `test`
+    the original ran to the other side's value, or the constant +- 1) towards blocks no clean case reached; a
+    steered world that crashes is repaired and compared again. Steered worlds that run clean are full comparisons:
+    a difference on one is a FAIL ("a steered world of seed ..."), and they count towards the 20 clean cases.
+  - Thread-local storage: during a run `fs:[0x2C]` points at a fake TLS array whose slots lead to an arena page, so
+    the render functions that read `*(fs:[0x2C])[0]` get a world like any other memory.
+  - `_chkstk` 0xCA0820 (big stack frames) runs for real instead of being stubbed.
+  - A call the port makes through a function pointer or vtable pops what the original's call at the same position
+    popped (a helper that leaves the cleanup to the callee works as in the game).
+  - Up to 4096 callee calls per run.
 - What it compares on every case: all general registers (ECX / EDX too), ESP, x87 depth and ST0, XMM0-7, the stack
   arguments, every byte of the arena and every page of the exe image that was written, and the ordered list of calls
   to functions outside the body (target, the registers the callee reads, its stack arguments, x87 depth). A fault on
-  one side only is a FAIL. Replace nothing the judge cannot see: a call through a function pointer or a vtable is not
-  stubbed and ends the case in a fault on both sides.
+  one side only is a FAIL. Calls through a function pointer or a vtable go to the indirect stub (random objects
+  carry vtable pointers into the judge's vtable page) and are compared like direct calls.
 - To override a wrongly detected callee (stack size, float result, which registers it keeps), ask the coordinator; do not
   edit `callees.toml` yourself.
 - Judge source hash (SHA-256 of `crates/sr2-judge/src/*.rs`, `build.rs`, `callees.toml` and `crates/sr2-hook/src/registry.rs`):
-  `7ce32b0e02b9a5fc2d90d426207c41cc4488f7e3881b1b6d3c65d4bee35675e2`. If a run prints a different hash, stop and tell the coordinator.
+  `261478f18c2eb8fde1ba08369684b2500aacb0563b5a8088345f000dccb8f25f`. If a run prints a different hash, stop and tell the coordinator.
 
 ## Checks
 - Pure functions: a relocated-original shadow (detour::relocate) for the first 3000 calls, keeping the
