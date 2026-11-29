@@ -256,3 +256,25 @@ scratch copy.
 Coordinator follow-up: 9 ports duplicated replacements already in older modules (port_s1/s4/s5/s6) and were
 removed; the judge's pop-count guess at indirect calls now skips saved registers that are rewritten before the
 call, which turned several held allocator inits into PASS.
+
+### 2026-11-28: naming round, 4 Sonnet naming agents (docs 65-68)
+
+Candidates: 3,183 unnamed functions of 16-200 bytes with a caller score of 1.5 or more, split by address into 4
+lists of about 800.
+
+| | 5-hour | Week |
+|---|---:|---:|
+| Before | 27% | 48% |
+| After the last agent | 32% | 49% |
+
+| Agent | Tokens | Names (named / documented) | Tokens per name |
+|---|---:|---:|---:|
+| n1 doc 65 (0x401230-0x60C6C0) | 263k | 72 (15 / 57) | 3.7k |
+| n2 doc 66 (0x60E100-0x835E50) | 234k | 78 (24 / 54) | 3.0k |
+| n3 doc 67 (0x836C90-0xA68FD0) | 249k | 130 (20 / 110) | 1.9k |
+| n4 doc 68 (0xA693E0-0xDA2B20) | 286k | 123 (48 / 75) | 2.3k |
+| **Total** | **1.03M** | **403** | **2.6k** |
+
+**Result: 5% of the 5-hour window and 1% of the week for 403 names: about 80 names per 1%.** Every agent stopped
+well short of its list: past the first 300-500 cards the remaining small functions are mostly Havok / CRT / net
+packet builders and handle-check fragments with no evidence, so yield fell to about 1 name in 4 cards.

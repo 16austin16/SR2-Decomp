@@ -15270,3 +15270,406 @@ address,name,subsystem,status,notes
 0x00d07b10,physics_transform_slot_ensure_esi,physics,documented,"ESI=pointer to slot id; when the id is 0 or >0x80 allocates one (0xD07810), else uses slot 0x324F7C4+id*0x4C; stores the slot's [+0] into *ESI and the id holder into [slot+0x40] (64)"
 0x00d155b0,hash_table_31e78a8_index_by_name_ecx,ui,documented,"ECX=name (0 gives -1); string_hash_lower then scans 0xC byte rows from 0x31E78A8 (count [0x252A31C]) for the hash at +0; returns index or -1 (64)"
 0x00d94210,sse_transform_point_by_matrix_ecx,math,named,"ECX=out vec4, stack matrix (4 rows of 16 bytes), stack vec; out = v.y*row1 + v.x*row0 + v.z*row2 + row3; caller physics_shape_collect_mesh (64)"
+0x00412040,math_atanf_stack,math,named,"float wrapper around crt_ci_atan (x87 atan of the stack argument, result returned in st0) (65)"
+0x0041cb40,ai_order_record_init_eax_all_minus1,ai,documented,"fills 0x38-byte record at EAX with -1 in +0..+0x1C, +0x24, +0x28 and zero elsewhere (65)"
+0x00427580,math_float_to_half_stack,math,named,converts float (stack) to 16-bit half float; flushes to 0 below exponent -7 (65)
+0x00428e40,ai_groups_lists_init,ai,documented,only caller xtbl_load_ai_rank_attribs; clears [0xEE1868]/[0xEE186C] and links 13 nodes of 0x1C bytes at 0xEE1870 into a circular list (owner of ai_groups_release_finished list) (65)
+0x0042eea0,math_vec3_cross_ecx_stack_to_eax,math,named,"eax = ecx x stack(vec3) (standard cross product, x87) (65)"
+0x00433190,ai_order_record_init_eax_edx,ai,documented,"resets order record at EAX: +0/+0x14/+0x18=-1, copies vec3 0x252A6D0 into +8, clears +4 and +0x20, sets flag bit 2 at +0x22 (65)"
+0x00435370,ai_vehicle_assignments_lists_init,ai,documented,"only caller xtbl_load_ai_rank_attribs; memsets 0x600 bytes at 0xEE19E8, clears [0xEE19E4]/[0xEE19E0] and links the node ring at 0xEE1A00 (list used by ai_vehicle_assignments_prune) (65)"
+0x00446460,ai_round_robin_state_init,ai,documented,"only caller xtbl_load_ai_rank_attribs; sets flags 0x253B14C, zeroes 0x96 dwords at 0xEE29A8 and the round-robin counter [0xEE27E4], seeds deadline [0xE9A3EC] from game time (65)"
+0x0045da00,ai_vehicle_records_lists_init,ai,documented,only caller xtbl_load_ai_rank_attribs; links the node ring at 0x253F060 (0x28-byte nodes) and stores its head in [0xEE331C] (list used by ai_vehicle_records_prune) (65)
+0x00465a00,math_float_approach_target_ecx_current_edx_rate_stack,math,documented,"moves float [edx] toward target [ecx] by [0xE8437C]*rate (stack), clamping at the target (65)"
+0x00466010,audio_voice_set_volume_or_invalidate_edx_stack,audio,documented,"calls audio_voice_set_volume(ecx=edx, float stack); writes 0xFF into [edx] when it fails (65)"
+0x004660f0,audio_voice_play_prepared_or_invalidate_esi_stack,audio,documented,calls 0x480220 (audio_voice_play_prepared) on ESI with a float stack arg; writes 0xFF into [esi] when it fails (65)
+0x00466660,util_free_ptr_deref_eax,util,documented,calls the allocator free import [0xDB80D0] with the dword at [EAX] (65)
+0x0046f700,audio_cue_record_by_index_ax,audio,documented,ax = index into 12-byte rows at 0x2574278 (bound [0x2526ABC]); 0xFFFF returns the dword at 0x2574284 (65)
+0x00476280,audio_ambience_slot_alloc,audio,documented,"allocs a 0x8C-byte record from allocator 0x27711F8, memset, index from counter [0x2526ADC] into table 0xEE3558, +0x78=0xFFFF (65)"
+0x00476ac0,audio_emitter_set_params_ecx_edx_esi_stack,audio,documented,"stack word = emitter index (0xFFFF none) into table 0xEE3558; sets flags +0x88, two vec3 at +0x48/+0x54 from EDX/ECX, position +8 from ESI, floats +0x20..+0x40 (65)"
+0x004796a0,foley_record_alloc_hash_name_ecx_stack,audio,documented,"allocates a 0x14-byte record from allocator 0x2771278, stores string_hash_lower(name) at +0 and packs the byte stack arg into bits 12..17 of +0x10; only caller foley_parse_record (65)"
+0x00479710,audio_foley_cue_max_distance_eax_a,audio,documented,"byte-identical twin of audio_foley_cue_max_distance_eax_b; row index [eax+0x10]&0xFFF into table 0xEE9178, returns float [row+0x28] times constant 0xE5C400 (65)"
+0x00479d10,audio_foley_cue_max_distance_eax_b,audio,documented,"row index [eax+0x10]&0xFFF into table 0xEE9178, returns float [row+0x28] times constant 0xE5C400 (65)"
+0x0047a2e0,audio_foley_cue_max_distance_by_index_ax,audio,documented,"ax = index into foley cue table 0xEE7178 (bound [0x2526AF4], 0xFFFF none -> 0.0); returns max distance as in audio_foley_cue_max_distance_eax (65)"
+0x0047c1b0,util_array_for_each_call_stride,util,documented,calls thiscall callback (stack 4) for count elements (stack 3) of stride (stack 1) starting at base (stack 0) (65)
+0x0047ff10,audio_voice_slot_mark_fade_esi,audio,documented,ESI=voice handle; finds the 0x19C-byte slot in table 0xEEB8F8 (0x80 slots) and sets flag 0x400 in +0x198 unless +0x196 bit 0x80 or 0x800 set (65)
+0x00487a10,vehicle_physics_type_find_index_by_name,vehicle,documented,"string_hash_lower, linear search of pointer table 0xF52E58 (count [0x2526B64]) comparing hash at record+4; returns 16-bit index or 0; called from vehicle_info_parse_physics (65)"
+0x0048f2f0,radio_group_resolve_music_track_esi_edi,audio,documented,"allocs a 0xC-byte entry, hashes the name at [edi+0xC] and stores the audio_music_find_by_hash index (word) into it; only caller radio_groups_parse_record_2 (65)"
+0x004905c0,radio_playlist_set_tracks_by_name_eax_stack,audio,documented,"fills playlist record (table [0xF53094], 0x48-byte rows) from N name pointers at EAX via radio_track_find_by_name; used by luafn_playlist_save_list (65)"
+0x00491580,foley_collision_find_index_by_name_eax,audio,documented,"string_crc32 of name, linear search of 12-byte rows at [0xF53898] (count word [0x2526BCC]); returns index or 0xFFFF; caller weapon_info_parse_record (65)"
+0x00491950,foley_effect_find_index_by_name_eax,audio,documented,"string_crc32 of name, linear search of 12-byte rows at [0xF5389C] (count word [0x2526BD0]); returns index or 0xFFFF; caller xtbl_load_effects (65)"
+0x00494bf0,camera_mode_flags_set_by_index_eax,camera,documented,"jump table of 4 cases setting bytes [0x2526B96],[0xE99A68],[0x2526B93] (65)"
+0x0049df50,camera_forward_to_yaw_store_25f5c58,camera,documented,"builds mat33 from forward (ecx), orthonormalizes, takes yaw, stores float at [0x25F5C58], tail-jumps 0x497140 (65)"
+0x0049edb0,player_in_chunk_volume_flag8_eax,world,named,"player [0x21703D4] position (+0x14) tested with chunk_point_in_volume_flag8; returns bool, 0 without a player (65)"
+0x004a4770,table_2526c58_find_by_name_ecx_stack,world,documented,string_hash_lower of name then table_2526c58_find_by_id lookup; stack bool selects a fallback path when missing (65)
+0x004a47b0,table_2526c58_find_by_id_ecx,world,documented,searches 0x6C-byte rows of table [0x2526C58] (count [0xF5BB68]) for dword [ecx] at row+0xC; returns row or 0 (65)
+0x004a59e0,string_hash_table_init,data,named,"allocates 0xC00 + 0x3C0 bytes from allocator 0x2771278 and registers the pool named ""string_hash_table"" at 0x2612798; caller game_init_systems (65)"
+0x004a5a90,hash_table_260b644_find_value_by_name,data,documented,"string_hash_lower of name then hash_table_260b644 lookup (0x4A5F60, no insert); returns node value [node] or 0 (65)"
+0x004a5f60,hash_table_260b644_find_or_add_stack_key_flag,data,documented,"hash of key (stack 1), chain lookup in table [0x260B644] sized [0x260B648]; if flag (stack 2) set and free count [0x260B604]>0 allocates a node via 0x4A6210 (65)"
+0x004a6430,spawn_group_kind_find_by_name_edi,world,documented,stricmp of EDI against the 6 name pointers at 0xE99798; returns index or -1; used by spawn_info_groups_parse_record (65)
+0x004a6e80,spawn_info_row_find_by_name_stack,world,documented,"stricmp search of 0x674-byte rows at 0xF60D90 (count [0x2526C78], owner xtbl_load_spawn_info_ranks); returns row or 0 (65)"
+0x004b0e00,fraud_xtbl_row_find_index_by_name_stack,world,documented,stricmp search of 0x50-byte rows at [0x2526C9C] (count [0x2526C98]); -1 if absent; only caller fraud_level_instance::load_xtbl (65)
+0x004b6970,city_batch_push_entry_esi,render,documented,appends the 16-byte entry at ESI to array [0xF83B04] (count [0xF83B00]); flushes with city_batch_flush when 5 entries are queued (65)
+0x004bab10,mem_copy_0x54_bytes_ecx_to_eax,util,documented,copies 21 dwords from ECX to EAX (record copy used by chunk/effect code) (65)
+0x004bca70,bloodsplat_textures_init,effects,documented,"looks up texture ""bloodsplat01.tga"" twice (0xEC5CC8 / 0xEC5D38 materials) and clears 0xF8478C..0xF84794; caller game_init_systems (65)"
+0x004bdd40,shell_type_find_by_name_stack,weapons,documented,"stricmp search of 12-byte rows at 0xF847A8 (count [0x2526D00], table owner xtbl_load_shells); caller weapon_info_parse_record (65)"
+0x004be210,effect_object_part_defaults_init_eax,effects,documented,"resets an effect part record: flags +0=0x8002E, floats +0x5C..+0x74 from constants, +0xC4=3, +0xC8=4, vec3 0x252A6D0 copied to +0xCC (65)"
+0x004c24f0,explosions_lists_init,effects,documented,calls xtbl_load_explosions then links node rings at 0x2621F30.. and clears [0x2526D14]/[0x2526D0C]; caller game_init_systems (65)
+0x004c4170,feedback_tables_init,effects,documented,calls xtbl_load_feedback and xtbl_load_feedback_events then crc32-resolves entries of table 0xE993BC (count [0x2526D20]); caller game_init_systems (65)
+0x004c60b0,glares_release_occlusion_queries,render,documented,walks pointer slots 0xF849A8..0xF85498 calling 0xD19360 and clearing each; only caller xtbl_load_glares (65)
+0x004c6650,time_of_day_record_find_by_name,world,named,string_hash_lower then strnicmp over 0x84-byte rows at 0x263AF58 (count [0x2526D30]); -1 if absent (65)
+0x004c7510,glares_init_reset,render,documented,"sets the word at every 0x84-byte glare record to 0xFFFF and clears the 0x38-byte side records, then releases occlusion query slots 0xF849A8..; caller game_init_systems (65)"
+0x004c7570,gfx_set_color_floats_stack,render,named,four floats on stack converted with _ftol2 and passed to gfx_set_color (65)
+0x004d1c90,jump_dust_effects_init,effects,named,"effect_find_by_name for ""car_jump_dust"" and ""bike_jump_dust"" stored in [0xE9900C]/[0xE99010], links the node ring at 0xF99928; caller game_init_systems (65)"
+0x004e4f10,wind_type_find_index_by_name_stack,world,documented,stricmp search of 0x28-byte rows at [0x2526E34] (count [0x2526E2C]); returns index or 0; used by xtbl_load_wind (65)
+0x005050a0,fire_sticky_effect_hashes_init,effects,named,"string_hash_lower of ""fire_sticky"", ""fire_sticky_sm"", ""fire_sticky_sm02"" stored into 0x2659DD0..; caller game_init_systems (65)"
+0x00509650,mem_copy_0x44_bytes_ecx_to_eax,util,documented,"copies 17 dwords from ECX to EAX (x87 loads, matrix/transform record copy) (65)"
+0x00531700,player_image_find_by_name_edi,data,documented,"string_hash_lower then walks the list at [0x25273F4] (hash at +0x4C, name at +8, stricmp); used by xtbl_load_player_image_data (65)"
+0x00541da0,chunk_swap_info_find_by_id_stack,world,documented,searches 0x30-byte rows at 0x27971F0 (count [0x2527434]) for dword id (stack); returns row or 0; used by luafn_chunk_swap_sequence_start (65)
+0x00545c70,cash_sub_clamped_i64_ecx_eax_stack,progression,named,computes *eax(int64 cash clamp +-2e9 range 0x77359400/0x88CA6C00) minus *stack into [ecx]; used by crib_customization_charge and crib purchase (65)
+0x00545f10,lua_push_bool_from_byte_ptr_ecx_eax,script,documented,pushes a bool-typed value (type 1) from byte [ecx] onto the lua return stack at [eax+8]; used by luafn_* getters (65)
+0x00548330,crib_find_index_by_name,progression,named,"string_hash_lower of name, linear search of crib table [0x25274C0] (0x19C-byte rows, count [0x25274B8]); -1 when absent (65)"
+0x00549300,crib_find_by_name_hash_ecx,progression,named,"ECX points to a name hash; linear search of crib table [0x25274C0] (0x19C-byte rows, count [0x25274B8]) by row dword 0; returns row or 0 (65)"
+0x00549d10,cash_add_clamped_i64_ecx_eax_stack,progression,named,add twin of cash_sub_clamped_i64_ecx_eax_stack: [ecx] = clamp(*eax) + *stack within +-2e9 (0x77359400 / 0x88CA6C00) (65)
+0x00555d60,garage_row_find_by_field_10_14_18_esi,world,documented,"searches 0x94-byte rows at 0x2797BE0 (count [0x25274E0], owner garages_load_table) for the row whose dword +0x10, +0x14 or +0x18 equals ESI (65)"
+0x00555e20,garage_row_find_by_object_ptr_edi,world,documented,searches the same 0x94-byte garage rows for [[row+0x1C]+0x94] == EDI; returns row or 0 (65)
+0x0055f330,activity_clear_table_279a808_and_reset_slots,missions,documented,if game-mode activity object [0x2528C14] active memsets 0x258 bytes at 0x279A808 and resets 4 slots via 0x55E970 (65)
+0x00569860,hud_touch_combo_document_unload,ui,documented,"crc32_lower of ""hud_touch_combo"", finds the vint document in list [0x252A1AC] and runs vint_document_run_unload_script (65)"
+0x005bb700,diversion_triggers_update_active_by_flag_stack,missions,documented,sets [0x140A1B2]=!arg and activates/deactivates the type-7 trigger handles of table 0x140A4B0 (count [0x140A4AC]) by bit3 of [trigger+0x110] (65)
+0x005c3240,fuzz_crime_param_value_by_name,missions,named,"hashes name and searches crime param table (8-byte rows at [[crime+0x20]+0x6C]); logs ""FUZZ: Unknown parameter for this crime: %s"" when missing; returns float (65)"
+0x005df0e0,fight_club_fighter_group_init_ecx_stack,missions,documented,"clears the group via fight_club_fighter_group_clear then sets byte 0=1, sprintf name (stack) at +1, zeroes +0x44 and +0x148 (65)"
+0x005e6b20,math_vec3_equal_ecx_edx,math,named,true if all three floats of vec3 at ECX and EDX compare equal (65)
+0x005feac0,pushback_hood_entry_find_by_handle_ecx_esi,missions,documented,searches 0x24-byte entries at [esi+0x1288] (count [esi+0x133C]) for the handle whose first dword equals [ecx]; returns entry or 0 (65)
+0x00600990,pushback_hood_triggers_set_active_stack,missions,documented,"walks the 0x24-byte handle entries at [obj+0x129C] (count [obj+0x133C]), type-7 objects (triggers) activated/deactivated via 0xA6BCE0/0xA6BD60 by bool stack arg (65)"
+0x006052e0,hud_cash_message_slot_update_ecx_stack,ui,documented,"slot index ecx (clamped to 9), handle ptr stack1, last-index ptr stack2; creates/hides/updates a cash message via 0x79A810 finder (65)"
+0x006097c0,xtbl_driver_bailout_field_18_get_eax,missions,documented,returns dword [eax+0x18] of the driver-bailout info record; single caller xtbl_load_driver_bailout (65)
+0x00612380,diversion_list_has_object_edx,missions,documented,EAX=owner with circular list at +0x20; returns true when a node [+8] equals the handle [edx+0x44] (66)
+0x00626a60,diversion_trigger_list_27a3fb4_close_flagged,missions,documented,"walks list 0x27A3FB4 and calls 0x6267D0(node,0) for nodes with bit1 set (66)"
+0x00626b00,diversion_trigger_list_27a3fb4_set_active_stack,missions,named,"stack bool; walks the circular list 0x27A3FB4, sets bit0 of each node to !bool and activates/deactivates the type 7 trigger referenced by its handle [+8] (66)"
+0x0062b490,rand_pool_next_deadline_78_esi,world,documented,"ESI=object; takes next value of random pool 0xEC3AC0 (index [0xEC3ABC] wraps at 0x800), maps to 6000..10000 range, stores time+delta (wrapped at 0x6B49D200) at [esi+0x78] (66)"
+0x0062cb50,taxi_rival_score_max_update_edi_esi,missions,named,"EDI=slot, ESI=score; when the active activity [0x2527888] has kind 0x10 and state [+0x10]==4 raises [act+0x8C+slot*4] to ESI if larger (66)"
+0x0062cb90,taxi_rival_activity_check_then_62ca10_stack,missions,documented,"returns 0 unless activity [0x2527888] is kind 0x10, then tail-returns 0x62CA10(arg) (66)"
+0x0062cbc0,taxi_rival_activity_check_then_rival_won_text_stack,missions,documented,"returns 0 unless activity [0x2527888] is kind 0x10, then calls diversion_taxi_rival_won_text(arg) (66)"
+0x00634a30,object_is_player_and_diversion_state2_stack,missions,documented,stack object; true when its handle [+0x44] resolves to the player object [0x21703D4] and [0xEA1020]==2 (66)
+0x0063a630,diversion_whoring_hud_slot_close_252793c,missions,documented,if hud slot handle [0x252793C] is valid sets it to state 3 via hud_slot_set_state_eax and clears the variable (66)
+0x0067b640,diversion_slot_trigger_activate_eax,missions,documented,EAX=index into the 0x24-byte slot table 0x27A5EF8; resolves its handle (type 7 trigger) and calls trigger_activate (66)
+0x00680470,diversion_slot_resolve_by_key_ecx,missions,documented,"ECX=ptr to key; scans slots 0x27A5EFC (0x24 stride, count [0x2527B2C]); then resolves the slot handle [+0] to an object (66)"
+0x00680530,diversion_slot_index_by_key_to_e97410_ecx,missions,documented,"ECX=ptr to key; same scan of 0x27A5EFC, stores the index (or -1) in [0xE97410] (66)"
+0x00680c80,diversion_slots_trigger_set_active_stack,missions,named,"stack bool; for every slot of 0x27A5F10 (0x24 stride, count [0x2527B2C]) with a handle calls trigger_activate (bool==1) or trigger_deactivate (66)"
+0x00688220,gamesave_cheat_ids_collect_edx,progression,documented,EDX=dest dword array; for each of [0x140E5A8] cheats copies [cheat+8] from list 0x140E2A8 (or invalid id 0x33D630C); helper of gamesave_s20_cheats_save (66)
+0x006a74e0,mission_current_info_3c_get,missions,documented,"returns [[0x27B3C60]+0x3C] (current activity state), or 4 when [0x2527888], or -1 after clearing [0x1450380] when it is 5/6 (66)"
+0x006a7c90,mission_kind_index_by_name_edi,missions,documented,"EDI=name; stricmp over the 7 strings at 0xDD3004; returns index, 1 when the name is null (66)"
+0x006aa6d0,audio_player_slot_reset_eax,audio,documented,"EAX=slot in the 0x20-entry 0x78-byte table 0x27D4AC8; runs 0x6AA5E0, sets [+0x10]=-1 and [+0x1C]=0 (66)"
+0x006ab3f0,mp3_playlist_state_eaaf84_set_2,audio,documented,"sets [0xEAAF84]=2 and, when it was 3, sets flag [0xEAAF80]=1 (66)"
+0x006abce0,name_hash_table_1450418_find_index_eax,data,named,EAX=ptr to crc; open-addressing lookup (0x52A buckets) in index table 0x1450418 into records of 16 bytes at 0x27D5A78 keyed by crc; returns record index or -1; built by 0x6ABDB0 (66)
+0x006abdb0,name_hash_table_1450418_build,data,documented,"fills index table 0x1450418 (0x52A dwords) with -1, then inserts string_hash_lower of each name of table 0xE95E10 into records at 0x27D5A80; called from game_init_systems (66)"
+0x006b08c0,district_kind_flag_a_eax,world,documented,EAX=index into 0x44-byte rows at 0x1452BE8 whose first dword is a kind (0..0x43); jump table returns 1 for a subset of kinds else 0 (66)
+0x006b0940,district_kind_flag_b_eax,world,documented,EAX=index into 0x44-byte rows at 0x1452BE8; kind-1 (0..0x32) selects true/false through a jump table (66)
+0x006b2be0,stats_name_to_id_edi,progression,named,"EDI=name; stricmp over (name,id) pairs at 0xE95C00 until a null name; returns id or 0; caller stats_xtbl_load (66)"
+0x006bc860,unlockable_find_by_name_eax,progression,named,EAX=name; string_hash_lower and search of the 0xD0-byte table 0x27DD018 (count [0x145A29C]); returns record ptr or 0 (66)
+0x006bcd20,unlockable_key_find_or_invalid_eax_edi,progression,documented,EAX=name; string_hash_lower then search of the 0xD0-byte record table 0x27DD018 (count [0x145A29C]); writes the found key (or invalid id 0x33D630C) to [EDI] (66)
+0x006bce50,unlockable_field_b0_by_key_ecx,progression,documented,ECX=ptr to key; finds the 0xD0-byte record in table 0x27DD018 and returns [+0xB0] (0 if none) (66)
+0x006bce90,unlockable_field_b4_by_key_ecx,progression,documented,ECX=ptr to key; finds the 0xD0-byte record in table 0x27DD018 and returns [+0xB4] (0 if none) (66)
+0x006c37d0,cs_tier_index_by_hash_stack,cutscene,documented,"stack hash; compares with string_hash_lower of ""Ratty"",""Average"",""Pimp""; returns index 0..2 or 0; caller cs_camera_list_parse_tods (66)"
+0x006c70d0,cutscene_start_nav_set_ecx_edx,cutscene,named,"EDX,ECX=two vec3; stores them at [cs+0x10C] and [cs+0x118] of the cutscene object [0x2527D10] (cs_camera_list_parse_startnav) (66)"
+0x006ccfa0,cutscene_action_index_by_name_stack,cutscene,named,stack name; stricmp over the 0x3F 16-byte entries at 0xDD2B28; returns index or 0 (66)
+0x006cefb0,cs_camera_list_find_by_name_esi,cutscene,named,"ESI=list (data,count at +8), stack name; stricmp over 16-byte entries; returns entry ptr or 0; cs_camera_list_parse_shots (66)"
+0x006d8300,cutscene_table_index_by_name_stack,cutscene,documented,stack name; stricmp over 0x34 12-byte entries at 0xDD28A0 (names at +0); returns index or 0 when missing (66)
+0x006e93a0,anim_record_find_by_path_stack,anim,documented,"changes extension to "".anim"" in a local copy, looks the name up in container 0x28F0578 and returns record ptr in table 0x15B8800 (0x54 bytes, count [0x2527D6C]) or 0 (66)"
+0x006e9f40,anim_group_index_by_name_edi,anim,named,EDI=name; stricmp over the 0x2B strings at 0xE8EDD0 (owned by xtbl_load_anim_groups); returns index or -1; used by melee_styles_parse_display_name / weapon_info_parse_record (66)
+0x006ef4d0,anim_set_record_find_by_name_eax,anim,documented,EAX=name; lookup in container 0x28F0578 then record of 0x14 bytes at 0x168B090 (count [0x2527D74]) or 0 (66)
+0x00705420,physics_body_ptr_by_index_eax,physics,documented,EAX=index (< 0x1388); returns the pointer stored in the 0x28-byte entry table at 0x290FAA0 or 0 (66)
+0x007064c0,vec4_list_push_eax_edx,physics,named,"EAX=list {data,capacity,count}, EDX=16-byte vector; appends it and returns the new index, or -1 when full (physics_shape_collect_mesh) (66)"
+0x00709a90,vhashtable_hash_pair_edx,physics,documented,EDX=ptr to two dwords; multiply/xor integer hash of both words (0x1001/0x401/0x81 mixers) used by vhashtable insert_2/find_2 (66)
+0x0070b880,explosion_info_object_kind_ecx,effects,documented,"ECX=explosion record; returns [+0x60] when [+4]==0 else 0x10 when the handle resolves to a type 5 object, else 0 (66)"
+0x00717ac0,ragdoll_is_settled_esi,physics,documented,"ESI=object; ragdoll_find_for_object, then checks [r+0x1108],[r+0x1109],[r+0x1100] flags and timer at +0x11A8, falls through to 0x715340 (66)"
+0x00729d70,hk_vec4_mul_in_place_ecx_stack,havok,named,"ECX=dst hkVector4, stack=src; dst *= src component-wise (mulps) (66)"
+0x00735dd0,obj_phys_pos_get_ecx_stack,physics,named,"ECX=object, stack=out vec3; reads 3 floats of the 16-byte vector at [[obj+8]+0x10] (hk body position) (66)"
+0x00735e70,obj_phys_pos_set_ecx_stack,physics,named,"ECX=object, stack=vec3; writes x,y,z and w=0 to the 16-byte vector at [[obj+8]+0x10] (66)"
+0x0077a900,audio_play_simple_esi_stack,audio,documented,"ESI=voice struct; memsets a 0x5C-byte play request, sets volume 1.0, id from stack, then audio_play (66)"
+0x00782e60,player_saved_weapon_clear_and_flags,player,documented,sets [0xE8DD90]=-1 and clears the low 3 bits of [player+0x1162] (66)
+0x00783c70,cellphone_call_request_set_edx_ecx_stack,ui,documented,"clears 10-dword request block 0x29DC1F0, stores EDX at +0, copies ECX dwords from stack, copies block into 0x29DC014, sets [0x29DC03C]=1 and [0x29DC230]=-1 (66)"
+0x00786fb0,contact_index_by_name_eax,missions,named,"EAX=name; string_crc32 then linear search of the contact table 0x29DC25C (0x3AC bytes per entry, count [0x2528400]); returns index or -1 (66)"
+0x00787020,contact_index_by_human_handle_stack,missions,documented,"stack=object; scans contact table 0x29DC2FC (+0xA0 handle, 0x3AC stride): resolves handle to a human (type 1, [+0x3CC]!=2) and returns index whose object matches, else -1 (66)"
+0x00788410,cellphone_contact_find_by_name_eax,ui,named,EAX=name; string_crc32 search of the 0x2C-byte entries at 0x29DF058 (count [0x2528410]); returns entry ptr or 0; cellphone_dial_number_impl (66)
+0x0079abe0,hud_slots_29e46f0_update_all,ui,documented,"runs 0x799990 on each of the six 0x120-byte hud entries at 0x29E46F0, then 0x79A000 on each (66)"
+0x0079ac20,hud_slots_counter_dec_above_eax,ui,documented,EAX=threshold; for the six hud entries at 0x29E46F0 (0x120 stride) with flag byte==1 decrements the counter [+0xA4] when it is above EAX (66)
+0x0079d1b0,hud_slot_set_state_eax,ui,documented,"ECX=slot in the 0x3C-entry hud slot array 0x29E6C28 (0x3C-byte entries); EAX=new state 0..4 stored at +0x34, jump table sets float [+0x14] from +8 or +0x10 then calls 0x79CF40 (66)"
+0x0079d620,hud_msg_slot_find_value_20,ui,documented,calls 0x79CD40 (find) and returns [entry+0x20] or 0 (66)
+0x0079d700,hud_slot_handle_resolve_or_clear_eax_stack,ui,documented,"stack ptr to handle (0x1FFF index into 0x29E6C28 slot array, 0x3C entries); if slot state is 3 sets it to 4 via hud_slot_set_state_eax and rewrites the handle from the found entry [+0x20] else clears it (66)"
+0x007a2130,hud_msg_list_1f91040_find_by_id_esi,ui,documented,ESI=id; walks circular list 0x1F91040 comparing [node+8]; on hit calls 0x7A1DD0 then 0x7A1B10 (edi=4) else 0x7A1B10 only (66)
+0x007a4b30,minimap_icon_index_by_name_edi,ui,named,EDI=name; stricmp loop over the 0x81 strings of table 0xDD1718; returns index or -1; callers luafn_minimap_icon_add_group_do / add_item_do (66)
+0x007aae90,hair_salon_next_enabled_option_esi,ui,documented,ESI=menu; from option [esi+0x17C+[esi+0x38]*4] steps forward modulo 5 to the next entry whose [+0x168+i*4] is 0 (66)
+0x007ad970,food_store_flag_a_get_by_name_edi,ui,documented,EDI=name; matches the 4 strings of 0xDD1490 and returns byte [0x1F91B54+i]; caller food_store_play_voice (66)
+0x007ad9b0,food_store_flag_b_get_by_name_edi,ui,documented,EDI=name; matches the 4 strings of 0xDD14A0 and returns byte [0x1F91B58+i]; caller food_store_play_voice (66)
+0x007ada20,food_store_flag_b_set_by_name_edi,ui,documented,EDI=name; matches the 4 strings of 0xDD14A0 and sets byte [0x1F91B58+i]=1 (66)
+0x007b3fb0,player_object_2528854_type5_call_ac7ae0_edi,vehicle,documented,EDI=arg; resolves handle [0x2528854] through table 0x2149C64 (type [+0x4C]==5 vehicle) and calls 0xAC7AE0 with the gfx device acquired around it (66)
+0x007ba860,customization_item_find_by_name_eax,player,named,EAX=name; string_crc32 and linear search of the 8-byte table [0x25288B8] (count [0x25288BC]); returns index or -1; xtbl_load_customization_items (66)
+0x007bb930,customization_group_find_by_name_hash,player,documented,name via hash; string_hash_lower of each 0x14-byte entry of [0x25288D0] (count [0x25288D4]) against the hash of the argument; returns entry ptr or 0 (66)
+0x007c58d0,pcu_item_index_from_ptr_eax,player,documented,EAX=ptr into the 0x18-byte pcu item table 0x2A0A7F0 (count [0x25288FC]*3); returns index (ptr diff / 0x18) or 0xFFFF (66)
+0x007d0e60,pcr_anim_index_by_name_edi,player,named,EDI=name; stricmp loop over the 5 strings at 0xE8D29C; returns index or -1; callers luafn_pcr_set_anim / luafn_pcr_report_anims (66)
+0x007d58c0,player_preset_find_by_name_ecx,player,named,ECX=name; string_hash_lower search of the 0x18-byte table [0x252898C] (count [0x2528990]); returns entry ptr or 0; xtbl_load_player_presets (66)
+0x007d83c0,pcu_worn_slot_entry_find_by_id_eax_esi,player,documented,"EAX=pcu object ([+0x10] index), ESI=id; scans its 0x10-byte entries at 0x1FC8CC0+idx*0x80 (count table 0x1FC8C90) for [+4]==id; returns entry ptr or 0 (66)"
+0x007dac90,pcr_region_index_by_name_eax,player,named,"EAX=name; string_hash_lower and search of region table [0x2528A10] (0x10-byte entries, count at +0); gated by [0x2528A07]; returns index or -1; luafn_pcr_apply_regional_preset (66)"
+0x007dad20,pcr_preset_index_by_name_eax_region,player,named,"EAX=region index, name via hash; searches the 0x14-byte preset entries of that region; returns index or -1 (66)"
+0x007ec280,interface_screen_state_set_guarded_stack,ui,documented,stack state; stores it to [0xE8CF7C] unless [0x2528ADF]==1 or the current state is 0xB/0xD (66)
+0x007f4990,cutscene_slot_clear_flag_by_name_stack,cutscene,documented,stack name; stricmp over 8 entries of 0x54 bytes at 0x1FD52F8; clears the byte [entry+0x40] (66)
+0x007f4e00,lstr_text_id_from_ptr_ecx,ui,named,ECX=string pointer; when inside the localized text pool [0x2A15768..+[0x2A1576C]) returns the id stored at ptr-4 else 0 (66)
+0x007ff350,vec3_within_tolerance_ecx_edx_stack,math,named,"ECX,EDX=vec3 pointers, stack float tolerance; returns 1 when abs(dx), abs(dy), abs(dz) are all below the tolerance; vf2 of the vector compressors (66)"
+0x00801810,replay_event_queue_append_ecx_edi,net,documented,"ECX=byte tag, EDI=key, stack arg; appends 16-byte record to queue 0x212B1D0 (max 0x32) and memcpy of ECX bytes into buffer 0x212B164..0x212B230; only when [0x2528B48] is set (66)"
+0x00806660,object_net_data_6c_ptr_ecx,net,documented,ECX=handle; returns [obj+0xB0]+0x6C or 0; caller rocket_multi_registration::write_state_delta (66)
+0x0080b8d0,net_timeout_eb1fa0_arm_from_e8c414,net,documented,sets [0xEB1FA0]=[0xE843AC]+[0xE8C414] with game-time wrap at 0x6B49D200 (negative delta wraps up) (66)
+0x008190f0,mp_cust_package_unlocked_by_name_edi,multiplayer,documented,EDI=name; matches the 0x15 strings of 0xDD0F88 (xtbl_load_multiplayer_badges) and tests the bit in 0x1459588 (when [0x2527CE8] > 0x18D) (66)
+0x0082b5f0,net_player_list_count_by_flag_fa8,net,documented,walks the circular player list [0x217043C] counting players whose byte [+0xFA8] is 0 and 1; returns the counts (66)
+0x00836c90,net_pending_call_insert_eax_esi,net,documented,"allocates a node via 0x836F20 and links it in the circular list heads 0x212FFD0[esi]; stores owner, callbacks and timeout; callers veh_pkt_sub_1b, hud_pkt_sub_00, mission_restart_from_checkpoint (67)"
+0x008391f0,mover_net_deadline_810_set_100ms_ecx,net,documented,[ecx+0x810] = now + 0x64 ms with time wrap (0x6B49D200 / 0x94B62E00); caller mover_multi_registration::remote_do_frame (67)
+0x00839230,mover_net_deadline_810_expired_edx,net,documented,1 when [edx+0x810] is set and the wrapped time [0xE843AC] is past it; caller mover_multi_registration::remote_do_frame (67)
+0x00842660,mp_lobby_countdown_stop_if_active,multiplayer,named,"when hosting and [0x25291B5] is set: clears it and calls 0x5431F0 with the ""net_recv_lbby_upd"" record 0xEB2440; caller luafn_mp_lobby_stop_countdown (67)"
+0x00845d70,net_list_2a47028_count,net,documented,0 when [0x2A47038] is set and [0x2A4702C]==0; else counts nodes of circular list 0x2A47028 (next +0x790) (67)
+0x0084b5e0,net_list_2a4765c_find_by_id_edx,net,documented,first node of circular list 0x2A4765C (next +0xC) with [node]==EDX else 0; callers net_recv_arb_mover (67)
+0x0084b670,net_stream_read_u16_pair_lookup_ecx_edx_edi,net,documented,"reads two u16 from a net stream (cursor [ecx]); first is an index into pointer table 0xF7AAE8 (0x866 entries), returns row field; callers mover_multi_registration::create_from_data, net_recv_mover_* (67)"
+0x0084f2b0,vehicle_record_field_c_by_word_index_stack,vehicle,documented,"word index (not 0xFFFF, <0x866) into pointer table 0xF7AAE8; returns dword [[obj+0x4C] + idx*0x50 + 0xC]; caller sticky_data_compressor::decompress (67)"
+0x0087f680,net_deadline_set_ecx_edx,net,documented,"when [ecx+4]!=0 stores EDX there, otherwise [ecx] = session clock ([[0x2528C14]+8] or [0x212B160]) + EDX (67)"
+0x0087f6c0,net_deadline_set_from_offset_eax,net,documented,"[eax] = [eax+4] + session clock ([[0x2528C14]+8], else [0x212B160]); [eax+4]=0 (67)"
+0x0087f700,net_deadline_remaining_edx,net,named,"EDX=deadline {+0 time, +4 pending offset}; returns [edx+4] when set, else max(0, [edx] - session clock ([[0x2528C14]+8] or [0x212B160])) (67)"
+0x0087f760,net_deadline_reached_eax,net,documented,"1 when [eax] is set, [eax+4]==0 and [eax] <= session clock ([[0x2528C14]+8] or [0x212B160]) (67)"
+0x00881a40,mp_matchmaking_hud_refresh_all,multiplayer,documented,"calls 0x882A10, 0x884A10, 0x882B40, mp_matchmaking_teams_hud, 0x8874E0 in order (67)"
+0x00882980,ui_mp_sa_game_timer_item_set,ui,documented,"vint_dataitem_get_or_create(""sr2_sa_game_timer_item"") then vint_dataitem_set_value with a type-4 value; callers luafn_mp_popup_is_matchmaking (67)"
+0x00882af0,ui_mp_game_gsi_dataitem_refresh,ui,named,"frees the dataitem whose handle is [0x2529280] (table 0x31A96F0, 0x22C rows) and re-fetches the ""mp_game_gsi"" vint dataitem (vint_dataitem_get_or_create), storing its handle at [0x2529280] (67)"
+0x00884950,ui_mp_player_info_popup_get_or_load,ui,named,"finds the ""mp_player_info_popup"" document in the interface list [0x252A1AC] by crc or loads it with interface_document_load; caller luafn_mp_popup_open (67)"
+0x008885c0,ui_hit_marker_timer_recent_eax,ui,documented,"timer [0xEB4070] valid (>=0) and timer_elapsed_ms < [0x2797450]; callers human_take_damage, human_knockdown (67)"
+0x0088aea0,vehicle_respawn_hash_find_or_insert_stack_bool,vehicle,documented,hash (shift/xor mix) of int key into buckets [0x2A4C8D4] (size [0x2A4C8D8]); inserts a node from pool 0x2A4C898 when the bool is set (67)
+0x0088c4e0,mp_score_record_set_field4_dirty1_eax_edx,multiplayer,documented,"if [0x2529263]: sets bit0 of [eax], [eax+4]=EDX, restarts timer [0xEB4098] (now-1, wrap 0x6B49D200); callers net_recv_gb_change (67)"
+0x0088c590,mp_score_record_set_word_c_dirty8_eax_edx,multiplayer,documented,"if [0x2529263]: sets bit3 of [eax], word [eax+0xC]=DX, restarts timer [0xEB4098]; callers net_recv_player_score_upd (67)"
+0x0088c6a0,mp_score_record_set_field8_dirty1_eax_ecx,multiplayer,documented,"if [0x2529263]: sets bit0 of [eax], [eax+8]=ECX, restarts timer [0xEB4098]; callers net_recv_gb_change (67)"
+0x0088cab0,mp_list_2136b74_find_by_field4_edx,multiplayer,documented,0 when EDX==-1; else first node of circular list 0x2136B74 (next +0xC) with [node+4]==EDX (67)
+0x0088cae0,mp_list_2136b74_find_local_team_entry,multiplayer,documented,"when [0x2529260] and the player's team byte [player+0xFA8] is valid, finds the node of list 0x2136B74 with [+4]==team; caller mp_completion_open (67)"
+0x0088cb20,mp_list_2136b74_find_other_team_entry,multiplayer,documented,like 0x88CAE0 but looks up the opposite team (0 <-> 1); caller mp_completion_open (67)
+0x0088cb70,mp_list_2a4cbf4_count,multiplayer,documented,returns 0 when [0x2A4CC08] and [0x2A4CBFC]==0 else counts nodes of the circular list 0x2A4CBF4 (next at +0x14) (67)
+0x0089baf0,mp_variant_flag10_count_eax,multiplayer,documented,counts entries of the 0xB8-byte table 0x213B5A4 (count [0x25292D4]) with flag 0x10 for mode EAX in 0xB..0xD; callers luafn_get_num_mp_variants (67)
+0x008a6230,mp_derby_slot_offset_eax_ecx,multiplayer,documented,ECX 0..3 (jump table) -> EAX + 0x9C / 0xAC / 0xBC / 0x8C; callers mp_bh_activity_derby_participant_instance::vf11 (67)
+0x008a6270,xtbl_read_mp_derby_info_edi_stack,multiplayer,named,"reads ""PointScale"" (float, +0), ""MinPerHit"", ""MaxPerHit"", ""DestructionReward"" (uint, +4/+8/+0xC) into the struct EDI; caller mp_bh_activity_derby_info::vf0 (67)"
+0x008b2630,mp_mayhem_state_init_eax,multiplayer,documented,"EAX=state; zeroes [+0..+0x14], [+0xC] = [owner+0x1C4] (owner [+0x18]) else 0x1F4; callers mp_bh_activity_mayhem_host_instance::vf2 (67)"
+0x008b52b0,mp_world_cash_popup_at_cached_pos_stack,multiplayer,documented,calls activity_hud_world_cash_popup with the float arg and the vec3 at 0x252A6D0..0x252A6D8 (67)
+0x008bdb30,mp_snatch_slots_set_flag25_ecx,multiplayer,documented,"ECX=host; for the 4 slots with byte [+0x3CC+i] set, sets byte [row+0x25]=1 in the 0x5C-byte table [host] row [host+0x3A4+i*4] (67)"
+0x008c3390,mp_trafficking_state_reset_deadline_eax,multiplayer,documented,"zeroes [+8],[+0xC],[+0x10], deadline [+0x14] = now + 0x7D0 with time wrap, [+0x18]=1; caller mp_bh_activity_trafficking_host_instance::vf8 (67)"
+0x008c37e0,mp_trafficking_effect_icon_green_create_edi,multiplayer,documented,"when the target's vf11 is true and byte [+0x31]==0 looks up effect ""icon_green"" (effect_find_by_name) and creates it via 0x92D1A0 on the target handle (67)"
+0x008c38b0,mp_trafficking_effect_icon_lg_c_create_a_eax,multiplayer,documented,"EAX=target; looks up effect ""Icon_lg_c"" and creates it via 0x92D1A0 (type 3) on the target [+0x44] (67)"
+0x008c3960,mp_trafficking_effect_icon_lg_c_create_b_eax,multiplayer,documented,like 0x8C38B0 but creates it with type 5 on the object [[edi+4]+0xC] (67)
+0x008c4d40,mp_trafficking_info_index_of_row_ecx_esi,multiplayer,documented,index of the 0x34-byte row ESI in the array [ecx+0x150] (count [ecx+0x158]) or -1; caller xtbl_load_mp_bh_trafficking (67)
+0x008c4e00,mp_trafficking_participant_index_of_row_ecx_esi,multiplayer,documented,index of the 0x24-byte row ESI in the array [ecx+0x24] (count [ecx+0x2C]) or -1 (67)
+0x008c9df0,mp_team_damage_scale_eax,multiplayer,documented,"EAX=human; returns float [0xEB43FC] when [0x213CCD8] equals its team byte [+0xFA8], else 1.0; caller human_take_damage (67)"
+0x008cd1b0,mp_list_252933c_find_by_id_edx,multiplayer,named,first node of circular list 0x252933C (next at +4) with [node+0xC]==EDX else 0 (67)
+0x008ce720,pc_multi_session_name_ptr_or_null_eax,multiplayer,documented,"EAX=session; returns EAX+0x5CD when byte [+0x5CC] is set, else 0 (67)"
+0x008d7ae0,net_socket_select_readable_edi,net,documented,select() on one socket EDI with zero timeout and __WSAFDIsSet test; -1 on error (67)
+0x008de200,gamespy_sake_storage_url_build_esi,gamespy,documented,"first call snprintf(""http://%s.sake.gamespy.com/SakeStorageServer/Stora..."") into 0x25293D8 then sets up the request with callback 0x8DDFB0 (67)"
+0x00905550,net_conn_table_find_by_field8_edi,net,documented,scans the rows ([+8] stride) of the array object [0x25294EC] for the row whose [+8]==EDI; 0 when none (67)
+0x009060b0,net_conn_close_socket_by_field8_edi,net,documented,"finds the row via 0x905550, closesockets its socket [+0], sets it to -1 and state [+0x10]=4; callers net_recv_nat_2 (67)"
+0x0090a810,net_socket_shutdown_esi,net,documented,"when [esi+0x1C]==0 closesocket([esi]), frees two buffers and calls WSACleanup; else sets state [esi+0x14]=1 (67)"
+0x00915cb0,ai_slot_array_count_field2c_set_edx,ai,documented,EDX=object whose [+4] byte [+0x48] is the slot count; counts slot pointers (from +8) with [slot+0x2C]!=0 (67)
+0x00918480,action_node_group_index_by_name_hash,ai,documented,"string_hash_lower of the name, then scans the 0x60-byte rows of table 0x2ACDA44 ([0x25295B8] rows) for the hash; -1 when missing; callers action_nodes_parse_group (67)"
+0x00919f70,streamman_chunk_index_containing_addr_edi,streamman,documented,"loops the [0xF6FBD4] chunks of 0xF70B98: returns the index whose range [+0x118, +0x118+0x1C*[+0x114]) contains EDI, else 0xFFFF (67)"
+0x0091a070,door_effect_stop_esi,world,named,"ESI=door; if handle [+0x38] is a live type-6 object calls effect_object_stop(obj,1) and clears the handle; callers door_set_locked, net_recv_door_event (67)"
+0x0091a800,mover_effect_stop_esi,world,named,"ESI=mover; if handle [+0x38] is a live type-6 object calls effect_object_stop(obj,1) and clears the handle; caller general_mover::take_damage (67)"
+0x0091bb20,list_2143fa0_pop_set_owner_esi,world,documented,"pops the head of free list 0x2143FA0 (list_2143fa0_pop_head_eax), stores owner ESI at [+8], clears [+0],[+4]; 0 when ESI is 0 (67)"
+0x00921fc0,human_null_or_in_vehicle_class_1_eax,ai,documented,EAX=human or 0 -> true; else true when vehicle handle [h+0xD74] is a live type-5 object whose [[v+0x84E4]+0x9C] class is 1 (67)
+0x00922c50,notoriety_team_row_by_index_ecx_eax,ai,named,"ECX=team 1..6 selects one of the team_info tables (0xEB5378, 0xEB5BA0, 0xEB5E58, 0xEB6110, 0xEB6EB8); EAX index within [+0x200]..[+0x204] -> row ([+0x208] + idx*0x20) or 0 (67)"
+0x00929c20,world_lists_2529604_2529608_call_vf5_all,world,documented,for the two list heads 0x2529604 and 0x2529608 walks the circular list (next +0xB4) calling vf5 on each node; callers ovl_garage::show (67)
+0x0092c2e0,net_script_ref_resolve_al_esi,net,documented,"AL=kind 0..5 jump table: navpoint_find, script_door_find_by_crc, net_id_to_handle ... resolves a script reference ESI; callers hud_pkt_sub_02/03 (67)"
+0x0092f5d0,object_list_215d790_call_vf5_all,world,documented,snapshots then walks circular list 0x215D790 (next +0xB8) calling vf5; caller objects_reset (67)
+0x00932fa0,object_list_215d790_call_vf4_all_but_template,world,documented,walks circular list 0x215D790 (next +0xB8) calling vf4(1) on nodes with [+0xCC]==0 whose [[n+0xC0]+0x48] is not 0x92FDF0; caller cutscene_begin_callback (67)
+0x00933200,script_item_set_pos_matrix_eax_edx_stack,script,named,"EAX=item, EDX=vec3 -> [+0x14..0x1C], stack 9-dword matrix -> [+0x20], then physics_body_set_transform; caller script_item::vf9 (67)"
+0x00933a00,item_effect_stop_if_host_eax,world,documented,EAX=item; when [0x2528B48]==1 and [0x2528B49]==0 calls object_effect_f8_stop_edi; callers item_pickup_by_human (67)
+0x0093dc30,traffic_list_215da30_start_despawn_all,world,documented,walks circular list 0x215DA30 (next +0) calling traffic_record_start_despawn for nodes with [+8]!=0; callers demo_derby_info::vf12 (67)
+0x00941370,spawn_group_list_all_field28_set_ecx,world,documented,"ECX={count +4, array +8 of 0x1C rows}; 1 when every row's pointer has [+0x28] != -1; caller spawn_groups_check_categories (67)"
+0x00945ce0,ambient_humans_list_215de8c_update_all,ai,documented,"walks circular list 0x215DE8C calling 0x945C30 and, when true, 0x945B50; caller ambient_humans_budget_update (67)"
+0x0094a0f0,parking_spot_list_2c0f894_destroy_all,world,named,"clears heads [0x2C0F890]/[0x2C0F894], calls vf1(0) on every node (circular, next +0x78), then tail-jumps to 0x94A370; caller parked_vehicles_spawn_update (67)"
+0x0094a670,parking_spot_list_2c0f894_find_first_vf0_edi,world,documented,first node of circular list 0x2C0F894 (next +0x78) for which vf0(node) is true; caller parking_spot::vf3 (67)
+0x0094be80,world_list_215e07c_call_vf5_all,world,documented,walks circular list 0x215E07C (next +0xB8) calling vf5 of every node (67)
+0x0094eab0,spawn_list_215e090_process_all,world,documented,"walks circular list 0x215E090 (next at +0) calling 0x94E820 on each node; callers mission_end, spawn_records_resolve_templates (67)"
+0x00953e30,searchlight_clear_field_e8_eax,world,documented,"when 0x952F10 accepts the searchlight, clears [eax+0xE8]; caller searchlight_update (67)"
+0x00958150,train_car_unlink_esi,vehicle,documented,"ESI=car; clears prev/next links [+0x14]/[+0x18], removes it from parent [+0x10] slot array and decrements the parent count [+0x20]; callers el_train_update, el_train_place_cars_on_spline (67)"
+0x0095f5b0,human_set_flag_c0_bit6_al_ecx,human,documented,"ECX=human, AL=bool -> bit 6 of [h+0xC0]; when set (and not dead) calls human_anim_set_update, or net_send_human_pkt_6 per rig action flag (67)"
+0x00960930,human_rig_has_action_1b1_or_165_eax,human,documented,EAX=human; scans 3 rig action slots (0x34 stride from [rig+0xC8]) for id 0x1B1 or 0x165 with bit0 of [+0x1C] (67)
+0x009609a0,human_rig_has_action_1b2_eax,human,documented,EAX=human; scans the 3 rig action slots (0x34 stride from [rig+0xC8]) for id 0x1B2 with bit0 of [+0x1C] (67)
+0x009609e0,human_rig_has_action_47_or_13d_eax,human,documented,EAX=human; scans the 3 rig action slots (0x34 stride from [rig+0xC8]) for id 0x47 or 0x13D with bit0 of [+0x1C] (67)
+0x00960e00,table_dd0c10_name_by_index_eax,data,documented,"EAX=index; -1 returns the string ""None"" (0xDD8308), else the dword at 0xDD0C10[index] (67)"
+0x009633b0,ai_human_look_target_set_ecx_edx_stack,ai,documented,"stack human, ECX=target handle -> [h+0x100C], EDX vec3 -> [h+0x1010..0x1018]; calls human_set_look_at_point or ai_gaze_clear (67)"
+0x00964660,human_team_despawn_all_stack_bool,human,documented,"walks human list 0x215E908 (next +0xB8); for humans whose [+0x111C] equals the team arg, kills (human_apply_damage 1000) or calls vf4; callers luafn_team_despawn, cutscene_action_team_despawn (67)"
+0x0096a6d0,human_bone_world_pos_e88678_ecx_esi,human,documented,same as 0x96A790 using bone index [0xE88678] (67)
+0x0096a790,human_bone_world_pos_e8867c_ecx_esi,human,documented,ECX=human; copies pos [h+0x14] to ESI; when rig and bone index [0xE8867C] valid calls rig_bone_transform; else adds a constant to Y (67)
+0x0096b0e0,table_215e910_index_by_name_stack,data,documented,scans 0x64-byte rows from 0x215E910 ([0x215E90C] rows) with __stricmp against the stack name; -1 when missing; caller weapon_info_parse_record (67)
+0x0096d8b0,human_rig_any_track_action_flag3_eax,human,documented,"EAX=human; loops over [rig+0xC4] tracks, 1 when the action row (table 0xE90E48, 12 bytes) has bit 3 (67)"
+0x0096f240,human_rig_field_c_from_table_215fef4_ecx,human,documented,ECX=human; [[h+0x5E0]+0xC] = dword [0x215FEF4 + [h+0x10BC]*0x30] when index <=3 else 0 (67)
+0x009742a0,human_grab_state_clear_stack,human,documented,"stack human, stack bool; releases grab (human_grab_release) or clears [h+0xB25]=0xFF, [+0xB10], [+0xD10], [+0x100C..+0x1018] and calls ai_gaze_clear (67)"
+0x00988260,human_item_node_alloc_edi_stack,human,documented,"EDI=human; pops a node from list 0x2143FA0, sets owner [+8]=human, links it with 0x986D90 (human circular list [h+0xCF4]); callers item_pickup_by_human (67)"
+0x0098e670,human_count_live_handles_c40_c58_c70_esi,human,documented,"ESI=human; counts live type-1 handles stored at [h+0xC40], +0xC58, +0xC70 (continues the 0x18 stride) (67)"
+0x0098e900,human_handle_is_player_or_follower_ecx,human,named,"ECX=handle; resolves via handle table 0x2149C64 (type 1 check) then tail-calls human_is_player_or_player_follower, else 0 (67)"
+0x009a3830,human_list_d14_release_all_eax,human,documented,"EAX=human; walks the circular list [h+0xD14] (next +0x14) calling 0x9A37A0(node,1) (67)"
+0x009b3680,ai_target_handle_is_human_and_mode_1_to_3_or_5_edx,ai,documented,EDX=human; [h+0xEA8] must be a live handle of type 1 (handle table 0x2149C64) and [h+0xEAC] in 1..3 or 5 (67)
+0x009b3710,ai_human_class_18_occupant_ea8_ea_zero_eax,ai,documented,EAX=human with [+0x149]==0x18; occupant of vehicle [+0x154] has [+0xEA8]==0 and [+0xEAC]==0 (67)
+0x009b37a0,human_rig_any_track_action_2f9_or_2fa_eax,human,documented,"EAX=human; loops over [rig+0xC4] tracks, 1 when 0x6EFE30 returns 0x2F9 or 0x2FA (67)"
+0x009b3980,ai_human_class_22_vehicle_class_18_ecx,ai,documented,"ECX=human with [+0xEA8]==0, [+0x149]==0x22 and live type-1 handle [+0x154] whose [+0x149]==0x18 (67)"
+0x009b6b70,human_vehicle_transition_flags_clear_set_deadline_eax,human,documented,"EAX=human; when its [+0x44] handle is the player: sets [0x25284AE]=[0x25284AF]=1, clears bits in [h+0xC0]/[h+0xC8], deadline [h+0xEA0]=now+0x4B with time wrap; callers human_vehicle_transition_set_state_4_a/b (67)"
+0x009c3f90,human_weapon_max_reserve_eax_ecx_stack,weapons,documented,"EAX=inventory slot; tail-jumps to weapon_info_max_reserve([slot+8]) when the stack flag and slot are non-null, else 0 (67)"
+0x009c4ed0,weapon_fire_all_zero_args_stack,weapons,named,calls weapon_fire(...) with five zero stack args and the caller's own; callers ai_order_k0d_update (67)
+0x009df230,player_hit_points_set_to_field_1120,player,named,player_hit_points_set(human_set_hit_points) with (float)[player+0x1120]; caller mission_fail_flow_do_frame (67)
+0x009df280,player_float_188c_set_ecx_edx_stack,player,documented,EDX=player; when the stack float is positive and ECX in 0..3 stores it to [player+0x188C+ECX*4]; caller unlockable_reward_apply (67)
+0x009e35d0,player_vehicle_reset_2529771_set_timer_e9a6b0,player,documented,"clears [0x2529771], [0x252978C]; when [0xE9A6B0] is negative sets it to now+1000 with time wrap; callers player_controls_vehicle (67)"
+0x009e9180,pcu_stream_lists_contain_id_edx,player,documented,1 when [0x21CAA70]->[0]==EDX or any node of circular list 0x21CAA74 (next +0x48) has [node]==EDX; caller luafn_pcu_is_streaming_done (67)
+0x009e9b70,pcr_worn_clear_flag_3c_bit4_all,player,documented,"walks the 0x14-byte list heads 0x21ED518..0x21EDBF8, clears bit4 of [node+0x3C] (calling 0x6E0F80 on the clothing) and returns whether any changed; caller luafn_pcr_add_default_clothing (67)"
+0x009f7af0,streamman_chunk_entry_find_by_name_edi_stack,streamman,documented,"EDI=chunk object ([+0x114] count, [+0x118] rows of 0x1C bytes); returns the row whose name [row+0] matches the stack string (__stricmp) or 0; callers shop_ambient_audio_stop, script_mover::vf6 (67)"
+0x009f9e50,general_mover_create_eax_stack,world,documented,"allocates via 0x9F7700 (or reuses EAX) and calls general_mover_init; callers mover_multi_registration::create_from_data, script_mover (67)"
+0x009fbb70,mover_pending_list_push_cx_edx_stack,world,documented,"appends {word CX, word stack, dword EDX} to the 8-byte array 0x21F2AB0 (max 0x20, count [0x252980C]); caller mover_multi_registration::create_from_data (67)"
+0x00a18340,game_init_table_2e400d8_links,world,documented,initialises 0x200 rows of 0x34 bytes at 0x2E400D8 with pointers into 0x2E468D0 / 0x2E498D0 (0x18 stride) and state 2; caller game_init_systems (67)
+0x00a52e00,script_vehicle_class_to_lua_type_eax,script,documented,"jump table maps class 0..5 to 0,1,2,3,4,5 (6 default); callers luafn_get_vehicle_type / luafn_get_char_vehicle_type (67)"
+0x00a539d0,script_lua_arg_float_opt_eax_edi,script,documented,"reads number at a Lua stack index with a default when nil (lua_tonumber, luaA_index); caller luafn_fade_out (67)"
+0x00a53c80,script_lua_arg_int_opt_a_edi,script,documented,reads integer Lua arg with default (lua_tonumber then _ftol2) and decrements the arg counter; callers luafn_ingame_effect_add/remove_trigger (67)
+0x00a53cf0,script_lua_arg_int_opt_b_edi,script,documented,"same shape as 0xA53C80; callers luafn_inv_weapon_disable_slot, luafn_inv_weapon_enable_or_disable_all_slots (67)"
+0x00a57cd0,script_object_link_into_lists_b_eax_ecx,script,documented,links node EAX into the circular list of owner ECX at head [+0x28] (links +0x64/+0x68) and copies [ecx+0xC] to [eax+0x54]; sibling of 0xA57D30 (67)
+0x00a57d30,script_object_link_into_lists_eax_ecx,script,documented,"links node EAX into two circular lists of owner ECX (heads [+0x24] via +0x68/+0x6C, [+0x1C] via +0x58/+0x5C) and copies [ecx+0xC] to [eax+0x54]; callers scrpt_pkt_sub_08 (67)"
+0x00a57d90,script_object_unlink_from_list_20_eax_ecx,script,documented,"sets [eax+0x54]=[0x33D6308] and unlinks node EAX from the circular list of owner ECX at head [+0x20] (links +0x64/+0x68); callers script_npc::dtor, security_level_instance::vf2 (67)"
+0x00a57e10,script_object_unlink_from_list_28_eax_ecx,script,documented,"sets [eax+0x54]=[0x33D6308] and unlinks node EAX from the circular list of owner ECX at head [+0x28] (links +0x68/+0x64); callers script_vehicle::dtor, security_level_instance::vf2 (67)"
+0x00a57f10,script_group_release_children_edi,script,documented,"EDI=group; clears bit1 of [+0x18] and calls vf8(0) on each child (list [+0x1C], next +0x58) whose [+0x60] bit0 is set; caller luafn_release_to_world (67)"
+0x00a580f0,script_list_2e7df0c_destroy_all,script,named,"clears heads [0x2E7DF08]/[0x2E7DF0C], calls vf1(0) on every node (next +0x30), tail-jumps to 0xA583D0; caller scrpt_pkt_sub_11 (67)"
+0x00a58680,script_list_2e7df0c_find_first_vf0_edi_b,script,documented,first node of circular list 0x2E7DF0C (next +0x30) for which vf0(node) is true (67)
+0x00a59240,script_volume_contains_obj_pos_eax_edi,script,documented,"EAX=object, EDI=volume; copies pos [+0x14..0x1C] (+const Y) and tests aabb_contains_point then bsp_point_in_volume (67)"
+0x00a592b0,script_interior_list_contains_obj_eax,script,documented,EAX=object; walks circular list 0x2529DEC (next +0x1C) and returns 1 when script_volume_contains_obj_pos (0xA59240) holds; caller luafn_character_is_in_interior (67)
+0x00a59560,script_interior_name_handles_release_edi,script,named,"releases 2 script name handles (script_name_handle_release) stored at [edi], [edi+4] when the session is hosting, sets them to -1; caller script_interior::vf1 (67)"
+0x00a5a760,script_list_2e896b4_destroy_all,script,named,"clears heads [0x2E896B0]/[0x2E896B4], calls vf1(0) on every node (next +0x8C), tail-jumps to 0xA5AA90; caller script_item::vf12 (67)"
+0x00a5ae40,script_list_2e896b4_find_first_vf0_edi_b,script,documented,first node of circular list 0x2E896B4 (next +0x8C) for which vf0(node) is true (67)
+0x00a5e340,script_list_2e95c64_find_first_vf0_edi,script,documented,first node of circular list 0x2E95C64 (next +0xD4) for which vf0(node) is true (67)
+0x00a5f060,script_navpoint_init_ecx,script,documented,"sets vtable 0xE43264 (script_navpoint) and default fields: [+0xC]=[0x33D6308], [+4]=0xA62940, [+0x15]=0xFF, zeroes [+8],[+0x10],[+0x14] (67)"
+0x00a5f6f0,script_navpoint_reference_create_ecx,script,documented,"builds the ""Navpoint"" script object via 0xA5FB70 (same shape as the ""NPCReference"" factory 0xA620A0) (67)"
+0x00a5fe20,script_list_2eff40c_collect_filtered_stack,script,documented,"walks circular list 0x2EFF40C (next at +0x58), pushes nodes accepted by 0xA25540 into a caller array {+0 flag,+4 buf,+8 max,+0xC count} (67)"
+0x00a62050,script_list_2f25254_destroy_all,script,named,"clears heads [0x2F25250]/[0x2F25254], calls vf1(0) on every node (next +0x17C), tail-jumps to 0xA62380; caller scrpt_pkt_sub_0c (67)"
+0x00a620a0,script_npc_reference_create_ecx,script,documented,"builds the ""NPCReference"" script object via 0xA625E0 and calls its vf0/vf1 init; caller 0xA62710 (67)"
+0x00a626d0,script_list_2f25254_find_by_word108_edi,script,documented,walks circular list 0x2F25254 (next +0x17C) for a node whose word [+0x108] equals word [edi]; stores it at [edi+4] (67)
+0x00a62760,script_list_2f25254_find_first_vf0_edi_d,script,documented,first node of circular list 0x2F25254 (next +0x17C) for which vf0(node) is true (fourth twin of doc 64's finders) (67)
+0x00a62f70,script_list_2f30b5c_destroy_all,script,named,"clears heads [0x2F30B58]/[0x2F30B5C], calls vf1(0) on every node (next +0x120), tail-jumps to 0xA63280; caller script_path::vf3 (67)"
+0x00a637a0,script_instance_get_pos_matrix_type_edx,script,documented,"EDX=instance (or its [+0x18] target); copies pos (+0x1C..0x24) to ECX, 9-dword matrix (+0x28) to stack arg, type [+0x4C] to stack arg (67)"
+0x00a64300,script_table_2f30b60_find_first_vf0_stack,script,documented,scans the 0x70-byte rows from 0x2F30B60 ([0x2529E00] rows) until vf0(stack obj) fails/true; callers mp activity scripts (67)
+0x00a64f40,script_list_2f3524c_destroy_all,script,named,"clears heads [0x2F35248]/[0x2F3524C], calls vf1(0) on every node (next +0x8C), tail-jumps to 0xA65270; caller script_searchlight::vf12 (67)"
+0x00a655b0,script_list_2f3524c_find_first_vf0_edi_b,script,documented,first node of circular list 0x2F3524C (next +0x8C) for which vf0(node) is true; caller searchlight_find_by_name_crc (67)
+0x00a6ceb0,pair_list_2529e08_find_or_add_edi_esi,data,documented,"circular list head [0x2529E08]; finds node {+0 EDI,+4 ESI} or allocates one with 0xA6E020 and links it at the tail (68)"
+0x00a6d1f0,mp_activity_mask_set_bit_and_notify,multiplayer,named,sets bit (ECX) of 64-bit mask 0x2223CB8; with bool arg sends packet 0x6B '#' id 1 via net_send_packet_to_remotes; callers game_mode_activity_enter (68)
+0x00a6d2e0,mp_activity_mask_clear_bit_and_notify,multiplayer,named,clears bit (ECX) of 64-bit mask 0x2223CB8; with bool arg sends packet 0x6B '#' id 0 via net_send_packet_to_remotes; callers game_mode_activity_leave (68)
+0x00a6e810,script_trigger_list_2f8e88c_find_first_by_a6c230,script,documented,"circular list head [0x2F8E88C] (next at [node+0x188]); returns first node for which 0xA6C230(node) is true, else 0 (68)"
+0x00a6ea00,script_trigger_list_2f8e88c_find_first_vf0_edi,script,documented,"EDI=object; circular list [0x2F8E88C]; first node where EDI's vf0(node+0xB4) is true, else 0 (68)"
+0x00a70bd0,script_list_2f9b18c_find_first_vf0_edi,script,documented,"EDI=object; circular list [0x2F9B18C] (next at [node+0xBC]); first node where EDI's vf0(node) is true, else 0 (68)"
+0x00a7a340,streaming_chunk_entry_find_by_id_esi,streaming,documented,ESI=word id; scans [0x2223DEC] 0x20-byte entries (count [0x2225A24]) by first word; returns [e+0xC] + [e+0x10]*12 or 0 (68)
+0x00a7c910,world_grid_entries_pack_edx,world,documented,EDX=out dword pairs; for each of [0x2225A24] 0x20-byte entries of [0x2223DEC] stores [+0xC] and either [+0x18] or [+0x1C] depending on byte [+0x20 of previous]; gamesave_s01_world_grid_save helper (68)
+0x00a7c9d0,world_grid_entries_unpack_ecx_edx,world,documented,"ECX=in dword pairs, EDX=count (stored to [0x2225A24]); fills [0x2223DEC] entries (+4,+0x10,+0x1C) and sets byte +0x18=1; gamesave_s01_world_grid_load helper (68)"
+0x00a86e00,lower_bound_dword_key_rec8_eax_ecx_stack,util,named,"EAX=ptr to key dword, ECX=end, stack begin; binary search over 8-byte records for the first record with key >= *EAX (68)"
+0x00a8d010,road_query_point_in_volume_ecx,world,documented,"ECX=road node (volume ptr [+0x70]), stack ptr to point ptr; calls bsp_point_in_volume with radius dword 0xDD0970; filter used by road_query_cb_nearest_lane (68)"
+0x00a8fa90,tree_instance_node_alloc_vtable_e448a4,world,documented,allocates 0x60 bytes from the allocator at 0x2791848 (vf+0x1C) and sets the vtable 0xE448A4; returns 0 on failure; caller tree_instance_submit (68)
+0x00a93b40,node_pool_223e964_pop_head_and_reinit,data,documented,"unlinks head node of circular list 0x223E964, resets +8 to -1, +0xC/+0x10/+0x11 to 0 and relinks it at the head; returns node or 0 (68)"
+0x00a93fc0,node_pool_223e95c_release_all,data,documented,walks circular list [0x223E95C] calling 0xA941D0 on each node until the list is empty (68)
+0x00a94140,node_pool_223e960_pop_head_to_223e95c,data,documented,"unlinks head node of circular list 0x223E960, zeroes fields (+8..+0x18) and links it into list 0x223E95C; returns node or 0 (68)"
+0x00a94db0,wstr_line_count_eax,ui,named,"EAX=wide string; counts '\n' with wcschr, returns lines+1; callers garage / pause menu populate (68)"
+0x00aa37c0,xtbl_float_e8798c_set_if_unit_range,vehicle,named,stack float; stores it to [0xE8798C] and returns 1 only when 0 <= value <= 1 (sibling of xtbl_float_e87988_set_if_unit_range) (68)
+0x00aa6190,vehicle_class_not_3_4_phys_flag180_bit1_eax,vehicle,documented,"EAX=vehicle (needs [v+0x84D8]==1); class [[v+0x84E4]+0x9C] not 3 or 4, then bit1 of byte [[v+0x53C]+0x180] (68)"
+0x00aa6210,vehicle_class_not_3_4_phys_flag180_bit2_eax,vehicle,documented,"EAX=vehicle (needs [v+0x84D8]==1); class [[v+0x84E4]+0x9C] not 3 or 4, then bit2 of byte [[v+0x53C]+0x180] (sibling of the bit1 variant) (68)"
+0x00aa6820,vehicle_speed_scaled_int_ecx,vehicle,documented,ECX=vehicle (needs [v+0x84D8]==1); |velocity| * qw[0xE5CA90] + qw[0xE5BF70] truncated to int (68)
+0x00aa68b0,vehicle_speed_scaled_int_by_handle_eax,vehicle,named,"EAX=object handle; handle table 0x2149C64 check, type 5, then vehicle_speed_scaled_int_ecx (68)"
+0x00aa6f00,vehicle_info_flags_5b0_bit9_eax,vehicle,named,EAX=vehicle or 0; returns bit9 of dword [[v+0x84E4]+0x5B0] (68)
+0x00aa7460,vehicle_seat_occupant_by_slot_ecx_edx,vehicle,documented,"ECX=vehicle (needs [v+0x84D8]==1, count [v+0x6CE8]), EDX=slot; handle at [v+0x8AB0+slot*36]; returns vehicle_seat_occupant (68)"
+0x00aa76f0,vehicle_seat_index_of_occupant_stack,vehicle,documented,stack vehicle and human; scans the seat handle array [v+0x8ABC+i*0x24] for the seat whose occupant has the same handle [+0x44]; returns index or -1 (68)
+0x00aa7bb0,vehicle_door_open_edi_stack,vehicle,named,"EDI=vehicle, stack door index and three floats; wakes the body, 0xAC00D0 then 0xAC2330 / 0xAC23C0; caller cutscene_action_car_door_open (68)"
+0x00aa7c30,vehicle_door_close_edi_stack,vehicle,named,"EDI=vehicle, stack door index (<[v+0x55C]) and float; wakes the physics body and calls 0xAC01C0 on door record v+0x560+idx*0x120; caller cutscene_action_car_door_close (68)"
+0x00aae4f0,vehicle_info_field_3c_by_handle_ecx,vehicle,documented,"ECX=object handle; handle table 0x2149C64, type 5; when byte [[v+0x84E4]+4+0x78]==1 returns [[[v+0x84E4]+4]+0x3C], else 0 (68)"
+0x00ab1740,vehicle_phys_53c_by_handle_ecx,vehicle,named,"ECX=object handle; handle table 0x2149C64; returns [v+0x53C] when [v+0x84D8]==1, else 0 (68)"
+0x00ab4af0,vehicle_deadline_8ffc_set_now_plus_300_ecx,vehicle,named,ECX=vehicle; [v+0x8FFC] = game time [0xE843AC] + 0x12C with the 0x6B49D200 / 0x94B62E00 wrap (68)
+0x00ab5390,vehicle_class_2_or_3_no_contact_by_handle_ecx,vehicle,named,"ECX=object handle; handle table 0x2149C64, type 5, then tail-jumps to vehicle_class_2_or_3_no_contact_eax (68)"
+0x00ab7140,vehicle_class_force_lights_eax_stack,vehicle,documented,"EAX=vehicle handle (type 5), stack bool; switch on [[v+0x84E4]+0x2C0]-3 sets the force headlights-flash / siren-lights flags via 0xABA880 / 0xABA740 (68)"
+0x00ab7200,vehicle_flag_953a_bit1_by_handle_ecx,vehicle,named,"ECX=object handle; handle table 0x2149C64, type 5; returns bit1 of byte [v+0x953A] (68)"
+0x00ab8250,unlockable_progress_223f1ec_add_clamped_stack,progression,documented,stack float; [0x223F1EC] += arg clamped to 0..1; caller unlockable_reward_apply (68)
+0x00ab8e60,vehicle_door_index_by_name_eax_stack,vehicle,documented,"EAX=vehicle (needs [v+0x84D8]==1), stack name; scans [v+0x55C] 0x120-byte door records at [v+0x560+i*0x120] by stricmp of the name at [[rec+0xB4]]; index or -1; caller cutscene_action_car_door_open (68)"
+0x00ac7420,vehicle_info_name_hash_index_in_list_eax,vehicle,documented,"EAX=vehicle info row (table 0x2FAD1F8, 0x7D0 bytes), stack name; hashes name, finds the row index, then returns position of hash in list row [0x252A0B0+idx*12]; -1 if none (68)"
+0x00aca190,externalized_vehicle_component_find_by_hash_stack,vehicle,documented,"stack name; string_hash_lower then scans table 0x252A0A8 (count [0x2297A74], 0x10-byte groups with 0x38-byte entries) for the hash; returns the entry or 0 (68)"
+0x00ad2f50,vehicle_effects_8c2c_stop_all_stack,vehicle,documented,stack vehicle; effect_stop_by_handle on the 3 effect handles at [v+0x8C2C..+0x8C34] then zeroes them (68)
+0x00ae47a0,vehicle_camera_seat_index_by_name_edi,vehicle,named,EDI=name; stricmp against the 8-entry string tables 0xE876F0 and 0xE876D0; index or -1; caller vehicle_camera_seat_data_parse (68)
+0x00ae75a0,xtbl_vehicle_engine_params_find_and_parse_edi,vehicle,named,"EDI=xml node; finds child ""Engine_Params"" and parses it into table 0x312DED4; caller vehicle_info_parse_physics (68)"
+0x00b03eb0,vehicle_class_data_ptr_edx,vehicle,documented,"EDX=vehicle; class [[v+0x84E4]+0x9C]: 2 -> v+0x2D4, 3 -> v+0x508, else 0 (68)"
+0x00b03f80,vehicle_class_data_flag_bit1_set_bit0_clear_ecx,vehicle,documented,"ECX=vehicle; class 2 -> v+0x2D4, class 3 -> v+0x508 (see vehicle_class_data_ptr_edx); byte = (byte & 0xFE) | 2 (68)"
+0x00b04d10,vehicle_seat_slot_list_init_eax,vehicle,documented,"EAX=list; zeroes +0/+4, clears 8 slots (+0xC dwords, +0x2C dwords, +0x30.. = -1) and tail fields; used by vehicle_seat_records_reset_edi (68)"
+0x00b079b0,vehicle_seat_record_ptrs_get_eax_ecx,vehicle,documented,"EAX=vehicle, ECX=seat index <8; seat record = v+0x34C+idx*0xA8; fills optional outs (+0x48, +0x84 sub-pointers, vehicle_from_handle, vehicle_seat_occupant) (68)"
+0x00b07ba0,vehicle_interaction_rider_kind1_sub5_eax,vehicle,documented,result of vehicle_interaction_rider_find; true when [+4]==1 and [+8]==5 (68)
+0x00b07df0,vehicle_interaction_rider_value_by_kind_eax,vehicle,documented,"result of vehicle_interaction_rider_find; kind [+4]: 1 -> [+0x60], 2 -> [+0x84] (or [+0x28] when -1), 3 -> returns it as is; -1 otherwise (68)"
+0x00b16780,vehicle_seat_records_reset_edi,vehicle,documented,"EDI=vehicle; zeroes [v+0x890], re-inits the 8 seat records at v+0x34C (stride 0xA8) with 0xB04D60, [v+0x348]=0, [v+0x88C]=-1 and the lists at +0x894 / +0xBDC (68)"
+0x00b26e00,vehicle_seat_timers_8a74_randomize_stack,vehicle,documented,"stack vehicle; for the 8 seats calls timer_set_random(0x1F40, 0x1388) on the timers at [v+0x8A74+i*4] and clears the bytes at [v+0x8A94+i] (68)"
+0x00b29350,vehicle_ai_set_no_stop_enter_and_no_passenger_exit_stack,ai,named,"stack vehicle; calls vehicle_ai_set_force_flag_no_stop_enter_with_driver(v,1) and vehicle_ai_set_force_flag_force_no_passenger_exit(v,1) (68)"
+0x00b698b0,weapon_name_table_find_stdcall,weapons,documented,stdcall(name); stricmp scan over 0x14-byte entries at [0x22D7B54] (count [0x22D7B50]); returns entry or 0 (68)
+0x00b6d670,xtbl_read_child_feedback_event_index_ecx,weapons,documented,"ECX=xml node, stack out dword ptr and name: child text -> string_crc32 -> feedback_event_index_by_id, falls back to 0xB6D320 lookup when unnamed; used by weapon_info_parse_record (68)"
+0x00b744f0,xtbl_next_sibling_named_eax_edi,data,documented,"EAX=xml node, EDI=name; walks [node+4] siblings, stricmp on [node]; returns node or 0 (68)"
+0x00b74990,xtbl_read_child_int_ecx,data,named,"ECX=xml node, stack child name and out int ptr; xml_find_child then xtbl_parse_int; returns 1 on found (68)"
+0x00b74a30,xtbl_read_child_short_ecx_esi,data,named,"ECX=xml node, stack child name, ESI=out word ptr; xtbl_parse_int result stored as 16-bit (68)"
+0x00b74ab0,xtbl_read_child_short_ecx_stack_out,data,named,"ECX=xml node, stack child name, ESI=out word ptr; returns 1 when the child exists (68)"
+0x00b74c90,xtbl_read_child_byte_ecx_esi,data,named,"ECX=xml node, stack child name, ESI=out byte ptr; xtbl_parse_int result stored as byte (68)"
+0x00b74d10,xtbl_read_child_byte_bool_ecx_esi,data,named,"ECX=xml node, stack child name, ESI=out byte ptr; xtbl_parse_int stored as byte; returns 1 when the child exists (68)"
+0x00b74ff0,xtbl_node_value_float_parse_stack,data,named,stack xml node; copies [node+0xC] value string and calls xtbl_parse_float (EDI buffer) (68)
+0x00b750d0,xtbl_read_child_bool_ecx,data,named,"ECX=xml node, stack child name and out bool ptr; xml_find_child then xtbl_parse_bool; returns 1 on found (68)"
+0x00b75430,xtbl_flag_children_to_bitmask_stack,data,documented,"stack node, count, name array; matches ""Flag"" child values against the array and ORs 1<<index into the result (68)"
+0x00b75500,xtbl_node_has_flag_child_named_eax,data,named,"EAX=xml node; scans children for attribute ""Flag"" whose value matches the stack name; returns bool; used by diversion/city mission loaders (68)"
+0x00b75710,xtbl_child_rgb_scaled_ecx_stack,data,named,ECX=xml node; xml_find_child then xtbl_get_rgb_attrs_scaled into stack out; callers time_of_day_parse_record (68)
+0x00b81cc0,util_wcscpy_safe_eax_ecx_stack,util,documented,"EAX=src, ECX=dst, stack capacity (StringCchCopyW shape); returns 0, 0x80070057 on bad size or 0x8007007A when truncated (dst terminated) (68)"
+0x00b81d50,util_wstrlen_bounded_256_edx_esi,util,documented,"EDX=wide string, ESI=out length; length up to 0x100 chars, returns 0x80070057 when unterminated (out 0) (68)"
+0x00b873f0,diversion_type_index_by_name_stdcall,missions,documented,stack name; string_hash_lower then vhashtable<>::find on table 0xEBDD3C; returns the stored index or -1 (68)
+0x00b8b7e0,vint_document_find_entry_by_name_stdcall,ui,documented,"stdcall(doc,&index,name): 0x40-byte entries at [doc+0x50], count [doc+0x450]; stricmp scan from a start index; returns entry+0x70 pointer (68)"
+0x00b97ea0,vint_object_create_by_type_name_eax_stack,ui,documented,"EAX=type name, stack parent; vint_type_find_by_name, creates via the type's vf1, vint_object_set_name_and_document and vint_object_attach_child; returns object (68)"
+0x00bd2370,open_hash_map_find_ecx_edi_stack,util,documented,"ECX=map {+0 keys/values,+8 mask}, EDI=key; open addressing with multiplier 0x9E3779B1 on key>>4, slot -1 is empty; returns value or the stack default (68)"
+0x00bd56c0,gfx_cmd_read_dword_eax_stack,render,documented,"EAX=command stream ([+0x14] cursor), stack out ptr; copies one dword and advances the cursor by 4 (gfx_execute_commands) (68)"
+0x00bd9c80,ptr_hash_map_3254a6c_find_or_add_stack,memory,documented,"stack key and add-flag; integer hash over [0x3254A6C] buckets (count [0x3254A70]); node key at +0x118, adds from pool 0x3254A30 when flag set (68)"
+0x00bdcb90,crc32_lower_ucs2_ecx,util,named,"ECX=wide string (low bytes used), stack out ptr and max length; tolower + CRC32 table 0xE843B8; writes crc to out and returns out (68)"
+0x00bdd130,time_stamp_add_wrapped_esi,util,documented,"ESI=ptr to time stamp, stack delta; wrap arithmetic with 0x6B49D200 / 0x94B62E00 / 0x35A4E900 against the game time [0xE843AC] (68)"
+0x00bdd5f0,time_stamp_set_delta_b4_wrapped_ecx_eax,util,documented,"ECX=ptr to time stamp, EAX=delta; stamp = delta + [0xE843B4] with the 0x6B49D200 / 0x94B62E00 wrap (68)"
+0x00be5340,mat33_rotation_y_esi_stack,math,named,"ESI=out 3x3 (9 floats), stack angle; cosf/sinf; [0]=c [2]=s [4]=1 [6]=-s [8]=c rest 0 (rotation about Y) (68)"
+0x00be9890,aabb_contains_point_translated_rotated_eax_ecx,math,named,"EAX=origin, ECX=point; p-origin rotated by mat33_mul_vec3_in_place(stack matrix) then aabb_contains_point (68)"
+0x00bf2860,util_strlower_copy_bounded_eax_stack,util,documented,"EAX=src, stack dst and capacity; copies strlen(src) lowercased bytes when it fits (capacity-1) (68)"
+0x00bf2d10,util_wstricmp_eax_ecx,util,named,EAX/ECX=two wide strings; case-insensitive compare via tolower; returns difference (68)
+0x00bf82f0,text_stream_skip_space_and_comments_eax,data,named,"EAX=text stream {+4 cursor,+0x8C line count}; skips whitespace, // and /* */ comments counting newlines (68)"
+0x00bf8d70,text_stream_read_int_esi,data,named,ESI=text stream; calls skip_space_and_comments then reads 0x hex or decimal integer at cursor [esi+4] (68)
+0x00bf8f60,text_stream_read_vec3_edi_esi,data,named,"EDI/EAX=text stream, ESI=out vec3; reads three floats separated by ',' tokens and skips trailing space (68)"
+0x00bfacf0,vsprintf_into_buffer_2347438_stub,debug,documented,"vsprintf(0x2347438, fmt, args) and returns 0; the release-build stub of a debug print (68)"
+0x00bff130,xml_writer_printf_ecx,file,documented,ECX=writer; vsprintf into 4 KB buffer then file_write; returns ([writer+0x158]==0) (68)
+0x00c06cb0,string_pool_init_esi_edi_eax,data,named,"ESI=pool, EAX=name (default ""string_pool""), EDI=capacity, stack data ptr; fills name [+0xC], data [+0x38], capacity [+0x3C]/[+0x4C], used [+0x44]=0 (68)"
+0x00c06d60,string_pool_append_esi_stack,data,documented,"ESI=pool {+0x38 data,+0x3C capacity,+0x44 used}, stack string; copies it incl. NUL after [used] if it fits and advances used; returns pointer or 0 (68)"
+0x00c06ee0,string_pool_find_index_ic_eax,data,documented,"EAX=pool {+0x38 packed 2-byte aligned C strings,+0x54 count}; stack name; stricmp scan, falls to 0xC06D60 on a miss (68)"
+0x00c07160,xtbl_name_hash_table_find_index_stdcall,data,documented,"stdcall(table,name); table {+0x60 bucket count,+0x64 buckets of 8-byte {name ptr,+4 word index}}; hash xtbl_string_hash_edx, __stricmp; returns word index or 0xFFFF (68)"
+0x00c14ab0,guid_compare_16_eax_ecx,util,named,memcmp of 16 bytes at EAX and ECX; returns -1/0/1 (GUID compare) (68)
+0x00c15eb0,queue_entry_234f238_add_edx_xmm0,util,documented,"appends {float xmm0, int EDX>=-1} to the 6-entry table at 0x234F238 (count [0x252A5CC]); returns index-0x7FFFFFFF or -1 when full (68)"
+0x00c173d0,split_page_mempool_hash_remove_ecx_eax,memory,documented,"ECX=mempool, EAX=key; split_page_mempool_hash_find_or_add (no add), unlinks the node from its bucket chain and frees it via 0xC17620 (68)"
+0x00c17580,split_page_mempool_hash_find_or_add_esi,memory,documented,"ESI=mempool, stack key and add-flag; integer hash into [esi+0x5C] buckets (count [esi+0x60]); adds node via 0xC17900 when flag set (68)"
+0x00c1a740,vec4_min_in_place_ecx_edx,math,named,"ECX/EDX = float[4]; ECX[i] = min(ECX[i], EDX[i]) for i 0..3 (68)"
+0x00c20ad0,inflate_buffer_eax_ecx_stack,file,documented,"EAX/ECX=src ptr/len, stack dst ptr/len, two out ptrs; fills the global z_stream at 0xED1FC4 and calls inflate; returns 1 (used by os_file_read_inflate) (68)"
+0x00c239a0,byte_buffer_write_u16_be_eax_ecx,util,named,"EAX=buffer {+8 data,+0x14 position}, ECX=value; writes high byte then low byte and advances position by 2 (68)"
+0x00c96870,crt_strstr,crt,named,"stdcall(haystack,needle) classic strstr; returns pointer or 0 (68)"
+0x00c99a1f,crt_fread,crt,named,"fread(buf,size,count,file) as _fread_s with bufsize -1 (68)"
+0x00c9b602,crt_wcsstr,crt,named,"stack (haystack, needle) wide strings; classic wcsstr; returns pointer or 0 (68)"
+0x00c9e573,crt_funlock_file_stack,crt,documented,"stack FILE*; file table 0xE80868 (0x20-byte entries up to 0xE80AC8): clears flag 0x8000 and unlocks lock 0x10+index, else leaves the FILE's own lock (68)"
+0x00ca7901,crt_getc_inline_edx_a,crt,named,"inline getc on FILE in EDX: --cnt, returns *ptr++, else __filbuf; unget path via __ungetc_nolock (68)"
+0x00ca8602,crt_getc_inline_edx_b,crt,named,byte-identical twin of crt_getc_inline_edx_a (another CRT instance) (68)
+0x00cd4ca0,lua_table_new,lua,named,"luaM_realloc 0x20 bytes, links into GC list, type 5, sets node vector (luaH_new) (68)"
+0x00cd5a80,lua_str_to_number_esi_stack,lua,named,"ESI=string, stack out double ptr; strtod then skips trailing whitespace, fails unless the whole string is consumed (luaO_str2d) (68)"
+0x00cd6360,lua_tonumber_convert_eax_edi,lua,named,"EAX=TValue, EDI=out TValue; number (3) is copied, string (4) converted via 0xCD5A80; returns out or 0 (68)"
+0x00cdaa40,lua_stack_realloc_stack,lua,named,"stack L, new size; luaM_realloc of the stack ([L+0x1C], size [L+0x20]), fixes the top and calls 0xCDA190 to relocate pointers (68)"
+0x00ce0b30,rig_load_slot_alloc_by_name_edi,anim,documented,EDI=name (must be <0x20 chars); scans the 0x48-byte slot table 0x251FB80..0x2524380 for a slot with bit0 clear and returns slot+0x251FB60; 0 when none; caller rig_load (68)
+0x00ce3050,anim_name_hash_find_slot_stack,anim,documented,"stack name; string_hash_lower, probes the 0x2BC0-slot index 0x24E1A68 (limit [0xE82080]) into 0x20-byte entries at 0x24F2F04 whose first key equals the hash; callers cutscene_anim_register (68)"
+0x00ceb570,rig_bone_palette_build_by_index_ecx_stack,anim,named,"ECX=rig index (-> 0x340D240 + (idx mod 0xBE)*0x5E8); calls rig_bone_matrices_transpose_to_palette(row, out) (68)"
+0x00cebca0,rig_blend_weight_244_set_clamped_ecx_stack,anim,documented,"ECX=rig index (-> 0x340D240 + (idx mod 0xBE)*0x5E8), stack float; stores it clamped to 0..1 in [row+0x244] (68)"
+0x00cec5d0,rig_row_from_index_then_ce5500_ecx,anim,documented,"ECX=rig index (-> 0x340D240 + (idx mod 0xBE)*0x5E8), tail-jumps to 0xCE5500 with the row; returns float 0 when index negative (68)"
+0x00cec840,rig_row_5cc_ensure_alloc_ecx,anim,documented,ECX=rig index (-> 0x340D240 + (idx mod 0xBE)*0x5E8); when [row+0x5CC]==0 sets it from the allocator 0xC22C00 (EDI=0x3453490) (68)
+0x00cecd30,rig_pose_buffers_alloc_by_index_ecx,anim,documented,"ECX=rig index (-> 0x340D240 + (idx mod 0xBE)*0x5E8, index<0 -> 0), calls rig_pose_buffers_alloc with EDI=row (68)"
+0x00ced680,rig_row_from_index_then_ce8760_ecx,anim,documented,"ECX=rig index (-> 0x340D240 + (idx mod 0xBE)*0x5E8), two stack args forwarded to 0xCE8760; returns float; 0 when index negative (68)"
+0x00cedae0,rig_pose_evaluate_blended_by_index_ecx_stack,anim,named,ECX=rig index (-> 0x340D240 + (idx mod 0xBE)*0x5E8); forwards three stack args to rig_pose_evaluate_blended (68)
+0x00cedb70,rig_tracks_update_cached_by_index_ecx_stack,anim,named,"ECX=rig index (-> 0x340D240 + (idx mod 0xBE)*0x5E8), stack float; calls rig_tracks_update_cached(row, 1, float) (68)"
+0x00d078e0,render_mesh_slot_ready_eax,render,documented,EAX=ptr to slot id (1..0x80); 0x4C-byte rows at 0x324F7C4; returns 1 when the slot's streaming fields (+0x34/+0x38/+0x3C) are clear for the current key [0x252A3F0] (68)
+0x00d07a90,render_mesh_slot_deactivate_esi,render,documented,"ESI=ptr to slot id (1..0x80, rows 0x4C at 0x324F7C4); walks the two lists [row+0x38] / [row+0x34] setting byte +0xCCC=1 on each node, clears [row+0x40] and the id (68)"
+0x00d099b0,gfx_height_mirror_scaled_252a328_to_int,render,documented,like gfx_height_scaled_252a328_to_int but returns (height-1) - rounded(height*[0x252A328]) (68)
+0x00d09a30,gfx_height_scaled_252a328_to_int,render,documented,base height 0xF0 or 0x1E0 chosen by aspect [0x22FDC1C]/[0x22FDC20]; multiplied by float [0x252A328] and rounded (ftol2) (68)
+0x00d09aa0,gfx_width_mirror_scaled_252a324_to_int,render,documented,base width 0x280 or 0x500 by aspect; returns (width-1) - rounded(width*[0x252A324]) (68)
+0x00d2a670,stream_write_cstr_or_null_ecx_stack,crt,documented,"ECX=stream wrapper ([+8] sink with write vf4); writes strlen bytes of the string or ""(null)""; returns ECX (68)"
+0x00d2b930,hk_chunk_free_stack,havok,documented,"stack ptr (user ptr of an hk chunk with 0x10-byte header); marks the header 0xDEADBEEF and calls hkThreadMemory_deallocateChunk(size,header) (68)"
+0x00d2b960,hk_chunk_alloc_stack,havok,documented,"stack size and tag; hkThreadMemory_allocateChunk(size+0x10) then fills the header (size, tag, magic 0x2345656) and returns ptr+0x10 (68)"
+0x00d56950,effect_object_part_update_key_edi_ecx_stack,effects,documented,"ECX=effect object ([+0x74] 16-byte entries, count [+0x78]), EDI=key, stack two dwords; stores them at entry+8/+0xC when the key exists (68)"
+0x00d56a40,effect_object_part_find_or_add_key_edi,effects,documented,"EAX=effect object, EDI=key, stack two dwords; 16-byte entries at [+0x74] count [+0x78]; adds {key,..,a,b} when absent (hkArray_grow_double) (68)"
+0x00d91fd0,script_heap_free_locked_stack,util,documented,stack ptr; when non-null and [0x2527BF7]!=1 takes the critical section 0x347ADE4 around script_heap_free (68)

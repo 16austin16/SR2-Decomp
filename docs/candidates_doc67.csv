@@ -1,0 +1,131 @@
+address,name,subsystem,status,notes
+0x00836c90,net_pending_call_insert_eax_esi,net,documented,"allocates a node via 0x836F20 and links it in the circular list heads 0x212FFD0[esi]; stores owner, callbacks and timeout; callers veh_pkt_sub_1b, hud_pkt_sub_00, mission_restart_from_checkpoint (67)"
+0x008391f0,mover_net_deadline_810_set_100ms_ecx,net,documented,[ecx+0x810] = now + 0x64 ms with time wrap (0x6B49D200 / 0x94B62E00); caller mover_multi_registration::remote_do_frame (67)
+0x00839230,mover_net_deadline_810_expired_edx,net,documented,1 when [edx+0x810] is set and the wrapped time [0xE843AC] is past it; caller mover_multi_registration::remote_do_frame (67)
+0x00842660,mp_lobby_countdown_stop_if_active,multiplayer,named,"when hosting and [0x25291B5] is set: clears it and calls 0x5431F0 with the ""net_recv_lbby_upd"" record 0xEB2440; caller luafn_mp_lobby_stop_countdown (67)"
+0x00845d70,net_list_2a47028_count,net,documented,0 when [0x2A47038] is set and [0x2A4702C]==0; else counts nodes of circular list 0x2A47028 (next +0x790) (67)
+0x0084b5e0,net_list_2a4765c_find_by_id_edx,net,documented,first node of circular list 0x2A4765C (next +0xC) with [node]==EDX else 0; callers net_recv_arb_mover (67)
+0x0084b670,net_stream_read_u16_pair_lookup_ecx_edx_edi,net,documented,"reads two u16 from a net stream (cursor [ecx]); first is an index into pointer table 0xF7AAE8 (0x866 entries), returns row field; callers mover_multi_registration::create_from_data, net_recv_mover_* (67)"
+0x0084f2b0,vehicle_record_field_c_by_word_index_stack,vehicle,documented,"word index (not 0xFFFF, <0x866) into pointer table 0xF7AAE8; returns dword [[obj+0x4C] + idx*0x50 + 0xC]; caller sticky_data_compressor::decompress (67)"
+0x0087f680,net_deadline_set_ecx_edx,net,documented,"when [ecx+4]!=0 stores EDX there, otherwise [ecx] = session clock ([[0x2528C14]+8] or [0x212B160]) + EDX (67)"
+0x0087f6c0,net_deadline_set_from_offset_eax,net,documented,"[eax] = [eax+4] + session clock ([[0x2528C14]+8], else [0x212B160]); [eax+4]=0 (67)"
+0x0087f700,net_deadline_remaining_edx,net,named,"EDX=deadline {+0 time, +4 pending offset}; returns [edx+4] when set, else max(0, [edx] - session clock ([[0x2528C14]+8] or [0x212B160])) (67)"
+0x0087f760,net_deadline_reached_eax,net,documented,"1 when [eax] is set, [eax+4]==0 and [eax] <= session clock ([[0x2528C14]+8] or [0x212B160]) (67)"
+0x00881a40,mp_matchmaking_hud_refresh_all,multiplayer,documented,"calls 0x882A10, 0x884A10, 0x882B40, mp_matchmaking_teams_hud, 0x8874E0 in order (67)"
+0x00882980,ui_mp_sa_game_timer_item_set,ui,documented,"vint_dataitem_get_or_create(""sr2_sa_game_timer_item"") then vint_dataitem_set_value with a type-4 value; callers luafn_mp_popup_is_matchmaking (67)"
+0x00882af0,ui_mp_game_gsi_dataitem_refresh,ui,named,"frees the dataitem whose handle is [0x2529280] (table 0x31A96F0, 0x22C rows) and re-fetches the ""mp_game_gsi"" vint dataitem (vint_dataitem_get_or_create), storing its handle at [0x2529280] (67)"
+0x00884950,ui_mp_player_info_popup_get_or_load,ui,named,"finds the ""mp_player_info_popup"" document in the interface list [0x252A1AC] by crc or loads it with interface_document_load; caller luafn_mp_popup_open (67)"
+0x008885c0,ui_hit_marker_timer_recent_eax,ui,documented,"timer [0xEB4070] valid (>=0) and timer_elapsed_ms < [0x2797450]; callers human_take_damage, human_knockdown (67)"
+0x0088aea0,vehicle_respawn_hash_find_or_insert_stack_bool,vehicle,documented,hash (shift/xor mix) of int key into buckets [0x2A4C8D4] (size [0x2A4C8D8]); inserts a node from pool 0x2A4C898 when the bool is set (67)
+0x0088c4e0,mp_score_record_set_field4_dirty1_eax_edx,multiplayer,documented,"if [0x2529263]: sets bit0 of [eax], [eax+4]=EDX, restarts timer [0xEB4098] (now-1, wrap 0x6B49D200); callers net_recv_gb_change (67)"
+0x0088c590,mp_score_record_set_word_c_dirty8_eax_edx,multiplayer,documented,"if [0x2529263]: sets bit3 of [eax], word [eax+0xC]=DX, restarts timer [0xEB4098]; callers net_recv_player_score_upd (67)"
+0x0088c6a0,mp_score_record_set_field8_dirty1_eax_ecx,multiplayer,documented,"if [0x2529263]: sets bit0 of [eax], [eax+8]=ECX, restarts timer [0xEB4098]; callers net_recv_gb_change (67)"
+0x0088cab0,mp_list_2136b74_find_by_field4_edx,multiplayer,documented,0 when EDX==-1; else first node of circular list 0x2136B74 (next +0xC) with [node+4]==EDX (67)
+0x0088cae0,mp_list_2136b74_find_local_team_entry,multiplayer,documented,"when [0x2529260] and the player's team byte [player+0xFA8] is valid, finds the node of list 0x2136B74 with [+4]==team; caller mp_completion_open (67)"
+0x0088cb20,mp_list_2136b74_find_other_team_entry,multiplayer,documented,like 0x88CAE0 but looks up the opposite team (0 <-> 1); caller mp_completion_open (67)
+0x0088cb70,mp_list_2a4cbf4_count,multiplayer,documented,returns 0 when [0x2A4CC08] and [0x2A4CBFC]==0 else counts nodes of the circular list 0x2A4CBF4 (next at +0x14) (67)
+0x0089baf0,mp_variant_flag10_count_eax,multiplayer,documented,counts entries of the 0xB8-byte table 0x213B5A4 (count [0x25292D4]) with flag 0x10 for mode EAX in 0xB..0xD; callers luafn_get_num_mp_variants (67)
+0x008a6230,mp_derby_slot_offset_eax_ecx,multiplayer,documented,ECX 0..3 (jump table) -> EAX + 0x9C / 0xAC / 0xBC / 0x8C; callers mp_bh_activity_derby_participant_instance::vf11 (67)
+0x008a6270,xtbl_read_mp_derby_info_edi_stack,multiplayer,named,"reads ""PointScale"" (float, +0), ""MinPerHit"", ""MaxPerHit"", ""DestructionReward"" (uint, +4/+8/+0xC) into the struct EDI; caller mp_bh_activity_derby_info::vf0 (67)"
+0x008b2630,mp_mayhem_state_init_eax,multiplayer,documented,"EAX=state; zeroes [+0..+0x14], [+0xC] = [owner+0x1C4] (owner [+0x18]) else 0x1F4; callers mp_bh_activity_mayhem_host_instance::vf2 (67)"
+0x008b52b0,mp_world_cash_popup_at_cached_pos_stack,multiplayer,documented,calls activity_hud_world_cash_popup with the float arg and the vec3 at 0x252A6D0..0x252A6D8 (67)
+0x008bdb30,mp_snatch_slots_set_flag25_ecx,multiplayer,documented,"ECX=host; for the 4 slots with byte [+0x3CC+i] set, sets byte [row+0x25]=1 in the 0x5C-byte table [host] row [host+0x3A4+i*4] (67)"
+0x008c3390,mp_trafficking_state_reset_deadline_eax,multiplayer,documented,"zeroes [+8],[+0xC],[+0x10], deadline [+0x14] = now + 0x7D0 with time wrap, [+0x18]=1; caller mp_bh_activity_trafficking_host_instance::vf8 (67)"
+0x008c37e0,mp_trafficking_effect_icon_green_create_edi,multiplayer,documented,"when the target's vf11 is true and byte [+0x31]==0 looks up effect ""icon_green"" (effect_find_by_name) and creates it via 0x92D1A0 on the target handle (67)"
+0x008c38b0,mp_trafficking_effect_icon_lg_c_create_a_eax,multiplayer,documented,"EAX=target; looks up effect ""Icon_lg_c"" and creates it via 0x92D1A0 (type 3) on the target [+0x44] (67)"
+0x008c3960,mp_trafficking_effect_icon_lg_c_create_b_eax,multiplayer,documented,like 0x8C38B0 but creates it with type 5 on the object [[edi+4]+0xC] (67)
+0x008c4d40,mp_trafficking_info_index_of_row_ecx_esi,multiplayer,documented,index of the 0x34-byte row ESI in the array [ecx+0x150] (count [ecx+0x158]) or -1; caller xtbl_load_mp_bh_trafficking (67)
+0x008c4e00,mp_trafficking_participant_index_of_row_ecx_esi,multiplayer,documented,index of the 0x24-byte row ESI in the array [ecx+0x24] (count [ecx+0x2C]) or -1 (67)
+0x008c9df0,mp_team_damage_scale_eax,multiplayer,documented,"EAX=human; returns float [0xEB43FC] when [0x213CCD8] equals its team byte [+0xFA8], else 1.0; caller human_take_damage (67)"
+0x008cd1b0,mp_list_252933c_find_by_id_edx,multiplayer,named,first node of circular list 0x252933C (next at +4) with [node+0xC]==EDX else 0 (67)
+0x008ce720,pc_multi_session_name_ptr_or_null_eax,multiplayer,documented,"EAX=session; returns EAX+0x5CD when byte [+0x5CC] is set, else 0 (67)"
+0x008d7ae0,net_socket_select_readable_edi,net,documented,select() on one socket EDI with zero timeout and __WSAFDIsSet test; -1 on error (67)
+0x008de200,gamespy_sake_storage_url_build_esi,gamespy,documented,"first call snprintf(""http://%s.sake.gamespy.com/SakeStorageServer/Stora..."") into 0x25293D8 then sets up the request with callback 0x8DDFB0 (67)"
+0x00905550,net_conn_table_find_by_field8_edi,net,documented,scans the rows ([+8] stride) of the array object [0x25294EC] for the row whose [+8]==EDI; 0 when none (67)
+0x009060b0,net_conn_close_socket_by_field8_edi,net,documented,"finds the row via 0x905550, closesockets its socket [+0], sets it to -1 and state [+0x10]=4; callers net_recv_nat_2 (67)"
+0x0090a810,net_socket_shutdown_esi,net,documented,"when [esi+0x1C]==0 closesocket([esi]), frees two buffers and calls WSACleanup; else sets state [esi+0x14]=1 (67)"
+0x00915cb0,ai_slot_array_count_field2c_set_edx,ai,documented,EDX=object whose [+4] byte [+0x48] is the slot count; counts slot pointers (from +8) with [slot+0x2C]!=0 (67)
+0x00918480,action_node_group_index_by_name_hash,ai,documented,"string_hash_lower of the name, then scans the 0x60-byte rows of table 0x2ACDA44 ([0x25295B8] rows) for the hash; -1 when missing; callers action_nodes_parse_group (67)"
+0x00919f70,streamman_chunk_index_containing_addr_edi,streamman,documented,"loops the [0xF6FBD4] chunks of 0xF70B98: returns the index whose range [+0x118, +0x118+0x1C*[+0x114]) contains EDI, else 0xFFFF (67)"
+0x0091a070,door_effect_stop_esi,world,named,"ESI=door; if handle [+0x38] is a live type-6 object calls effect_object_stop(obj,1) and clears the handle; callers door_set_locked, net_recv_door_event (67)"
+0x0091a800,mover_effect_stop_esi,world,named,"ESI=mover; if handle [+0x38] is a live type-6 object calls effect_object_stop(obj,1) and clears the handle; caller general_mover::take_damage (67)"
+0x0091bb20,list_2143fa0_pop_set_owner_esi,world,documented,"pops the head of free list 0x2143FA0 (list_2143fa0_pop_head_eax), stores owner ESI at [+8], clears [+0],[+4]; 0 when ESI is 0 (67)"
+0x00921fc0,human_null_or_in_vehicle_class_1_eax,ai,documented,EAX=human or 0 -> true; else true when vehicle handle [h+0xD74] is a live type-5 object whose [[v+0x84E4]+0x9C] class is 1 (67)
+0x00922c50,notoriety_team_row_by_index_ecx_eax,ai,named,"ECX=team 1..6 selects one of the team_info tables (0xEB5378, 0xEB5BA0, 0xEB5E58, 0xEB6110, 0xEB6EB8); EAX index within [+0x200]..[+0x204] -> row ([+0x208] + idx*0x20) or 0 (67)"
+0x00929c20,world_lists_2529604_2529608_call_vf5_all,world,documented,for the two list heads 0x2529604 and 0x2529608 walks the circular list (next +0xB4) calling vf5 on each node; callers ovl_garage::show (67)
+0x0092c2e0,net_script_ref_resolve_al_esi,net,documented,"AL=kind 0..5 jump table: navpoint_find, script_door_find_by_crc, net_id_to_handle ... resolves a script reference ESI; callers hud_pkt_sub_02/03 (67)"
+0x0092f5d0,object_list_215d790_call_vf5_all,world,documented,snapshots then walks circular list 0x215D790 (next +0xB8) calling vf5; caller objects_reset (67)
+0x00932fa0,object_list_215d790_call_vf4_all_but_template,world,documented,walks circular list 0x215D790 (next +0xB8) calling vf4(1) on nodes with [+0xCC]==0 whose [[n+0xC0]+0x48] is not 0x92FDF0; caller cutscene_begin_callback (67)
+0x00933200,script_item_set_pos_matrix_eax_edx_stack,script,named,"EAX=item, EDX=vec3 -> [+0x14..0x1C], stack 9-dword matrix -> [+0x20], then physics_body_set_transform; caller script_item::vf9 (67)"
+0x00933a00,item_effect_stop_if_host_eax,world,documented,EAX=item; when [0x2528B48]==1 and [0x2528B49]==0 calls object_effect_f8_stop_edi; callers item_pickup_by_human (67)
+0x0093dc30,traffic_list_215da30_start_despawn_all,world,documented,walks circular list 0x215DA30 (next +0) calling traffic_record_start_despawn for nodes with [+8]!=0; callers demo_derby_info::vf12 (67)
+0x00941370,spawn_group_list_all_field28_set_ecx,world,documented,"ECX={count +4, array +8 of 0x1C rows}; 1 when every row's pointer has [+0x28] != -1; caller spawn_groups_check_categories (67)"
+0x00945ce0,ambient_humans_list_215de8c_update_all,ai,documented,"walks circular list 0x215DE8C calling 0x945C30 and, when true, 0x945B50; caller ambient_humans_budget_update (67)"
+0x0094a0f0,parking_spot_list_2c0f894_destroy_all,world,named,"clears heads [0x2C0F890]/[0x2C0F894], calls vf1(0) on every node (circular, next +0x78), then tail-jumps to 0x94A370; caller parked_vehicles_spawn_update (67)"
+0x0094a670,parking_spot_list_2c0f894_find_first_vf0_edi,world,documented,first node of circular list 0x2C0F894 (next +0x78) for which vf0(node) is true; caller parking_spot::vf3 (67)
+0x0094be80,world_list_215e07c_call_vf5_all,world,documented,walks circular list 0x215E07C (next +0xB8) calling vf5 of every node (67)
+0x0094eab0,spawn_list_215e090_process_all,world,documented,"walks circular list 0x215E090 (next at +0) calling 0x94E820 on each node; callers mission_end, spawn_records_resolve_templates (67)"
+0x00953e30,searchlight_clear_field_e8_eax,world,documented,"when 0x952F10 accepts the searchlight, clears [eax+0xE8]; caller searchlight_update (67)"
+0x00958150,train_car_unlink_esi,vehicle,documented,"ESI=car; clears prev/next links [+0x14]/[+0x18], removes it from parent [+0x10] slot array and decrements the parent count [+0x20]; callers el_train_update, el_train_place_cars_on_spline (67)"
+0x0095f5b0,human_set_flag_c0_bit6_al_ecx,human,documented,"ECX=human, AL=bool -> bit 6 of [h+0xC0]; when set (and not dead) calls human_anim_set_update, or net_send_human_pkt_6 per rig action flag (67)"
+0x00960930,human_rig_has_action_1b1_or_165_eax,human,documented,EAX=human; scans 3 rig action slots (0x34 stride from [rig+0xC8]) for id 0x1B1 or 0x165 with bit0 of [+0x1C] (67)
+0x009609a0,human_rig_has_action_1b2_eax,human,documented,EAX=human; scans the 3 rig action slots (0x34 stride from [rig+0xC8]) for id 0x1B2 with bit0 of [+0x1C] (67)
+0x009609e0,human_rig_has_action_47_or_13d_eax,human,documented,EAX=human; scans the 3 rig action slots (0x34 stride from [rig+0xC8]) for id 0x47 or 0x13D with bit0 of [+0x1C] (67)
+0x00960e00,table_dd0c10_name_by_index_eax,data,documented,"EAX=index; -1 returns the string ""None"" (0xDD8308), else the dword at 0xDD0C10[index] (67)"
+0x009633b0,ai_human_look_target_set_ecx_edx_stack,ai,documented,"stack human, ECX=target handle -> [h+0x100C], EDX vec3 -> [h+0x1010..0x1018]; calls human_set_look_at_point or ai_gaze_clear (67)"
+0x00964660,human_team_despawn_all_stack_bool,human,documented,"walks human list 0x215E908 (next +0xB8); for humans whose [+0x111C] equals the team arg, kills (human_apply_damage 1000) or calls vf4; callers luafn_team_despawn, cutscene_action_team_despawn (67)"
+0x0096a6d0,human_bone_world_pos_e88678_ecx_esi,human,documented,same as 0x96A790 using bone index [0xE88678] (67)
+0x0096a790,human_bone_world_pos_e8867c_ecx_esi,human,documented,ECX=human; copies pos [h+0x14] to ESI; when rig and bone index [0xE8867C] valid calls rig_bone_transform; else adds a constant to Y (67)
+0x0096b0e0,table_215e910_index_by_name_stack,data,documented,scans 0x64-byte rows from 0x215E910 ([0x215E90C] rows) with __stricmp against the stack name; -1 when missing; caller weapon_info_parse_record (67)
+0x0096d8b0,human_rig_any_track_action_flag3_eax,human,documented,"EAX=human; loops over [rig+0xC4] tracks, 1 when the action row (table 0xE90E48, 12 bytes) has bit 3 (67)"
+0x0096f240,human_rig_field_c_from_table_215fef4_ecx,human,documented,ECX=human; [[h+0x5E0]+0xC] = dword [0x215FEF4 + [h+0x10BC]*0x30] when index <=3 else 0 (67)
+0x009742a0,human_grab_state_clear_stack,human,documented,"stack human, stack bool; releases grab (human_grab_release) or clears [h+0xB25]=0xFF, [+0xB10], [+0xD10], [+0x100C..+0x1018] and calls ai_gaze_clear (67)"
+0x00988260,human_item_node_alloc_edi_stack,human,documented,"EDI=human; pops a node from list 0x2143FA0, sets owner [+8]=human, links it with 0x986D90 (human circular list [h+0xCF4]); callers item_pickup_by_human (67)"
+0x0098e670,human_count_live_handles_c40_c58_c70_esi,human,documented,"ESI=human; counts live type-1 handles stored at [h+0xC40], +0xC58, +0xC70 (continues the 0x18 stride) (67)"
+0x0098e900,human_handle_is_player_or_follower_ecx,human,named,"ECX=handle; resolves via handle table 0x2149C64 (type 1 check) then tail-calls human_is_player_or_player_follower, else 0 (67)"
+0x009a3830,human_list_d14_release_all_eax,human,documented,"EAX=human; walks the circular list [h+0xD14] (next +0x14) calling 0x9A37A0(node,1) (67)"
+0x009b3680,ai_target_handle_is_human_and_mode_1_to_3_or_5_edx,ai,documented,EDX=human; [h+0xEA8] must be a live handle of type 1 (handle table 0x2149C64) and [h+0xEAC] in 1..3 or 5 (67)
+0x009b3710,ai_human_class_18_occupant_ea8_ea_zero_eax,ai,documented,EAX=human with [+0x149]==0x18; occupant of vehicle [+0x154] has [+0xEA8]==0 and [+0xEAC]==0 (67)
+0x009b37a0,human_rig_any_track_action_2f9_or_2fa_eax,human,documented,"EAX=human; loops over [rig+0xC4] tracks, 1 when 0x6EFE30 returns 0x2F9 or 0x2FA (67)"
+0x009b3980,ai_human_class_22_vehicle_class_18_ecx,ai,documented,"ECX=human with [+0xEA8]==0, [+0x149]==0x22 and live type-1 handle [+0x154] whose [+0x149]==0x18 (67)"
+0x009b6b70,human_vehicle_transition_flags_clear_set_deadline_eax,human,documented,"EAX=human; when its [+0x44] handle is the player: sets [0x25284AE]=[0x25284AF]=1, clears bits in [h+0xC0]/[h+0xC8], deadline [h+0xEA0]=now+0x4B with time wrap; callers human_vehicle_transition_set_state_4_a/b (67)"
+0x009c3f90,human_weapon_max_reserve_eax_ecx_stack,weapons,documented,"EAX=inventory slot; tail-jumps to weapon_info_max_reserve([slot+8]) when the stack flag and slot are non-null, else 0 (67)"
+0x009c4ed0,weapon_fire_all_zero_args_stack,weapons,named,calls weapon_fire(...) with five zero stack args and the caller's own; callers ai_order_k0d_update (67)
+0x009df230,player_hit_points_set_to_field_1120,player,named,player_hit_points_set(human_set_hit_points) with (float)[player+0x1120]; caller mission_fail_flow_do_frame (67)
+0x009df280,player_float_188c_set_ecx_edx_stack,player,documented,EDX=player; when the stack float is positive and ECX in 0..3 stores it to [player+0x188C+ECX*4]; caller unlockable_reward_apply (67)
+0x009e35d0,player_vehicle_reset_2529771_set_timer_e9a6b0,player,documented,"clears [0x2529771], [0x252978C]; when [0xE9A6B0] is negative sets it to now+1000 with time wrap; callers player_controls_vehicle (67)"
+0x009e9180,pcu_stream_lists_contain_id_edx,player,documented,1 when [0x21CAA70]->[0]==EDX or any node of circular list 0x21CAA74 (next +0x48) has [node]==EDX; caller luafn_pcu_is_streaming_done (67)
+0x009e9b70,pcr_worn_clear_flag_3c_bit4_all,player,documented,"walks the 0x14-byte list heads 0x21ED518..0x21EDBF8, clears bit4 of [node+0x3C] (calling 0x6E0F80 on the clothing) and returns whether any changed; caller luafn_pcr_add_default_clothing (67)"
+0x009f7af0,streamman_chunk_entry_find_by_name_edi_stack,streamman,documented,"EDI=chunk object ([+0x114] count, [+0x118] rows of 0x1C bytes); returns the row whose name [row+0] matches the stack string (__stricmp) or 0; callers shop_ambient_audio_stop, script_mover::vf6 (67)"
+0x009f9e50,general_mover_create_eax_stack,world,documented,"allocates via 0x9F7700 (or reuses EAX) and calls general_mover_init; callers mover_multi_registration::create_from_data, script_mover (67)"
+0x009fbb70,mover_pending_list_push_cx_edx_stack,world,documented,"appends {word CX, word stack, dword EDX} to the 8-byte array 0x21F2AB0 (max 0x20, count [0x252980C]); caller mover_multi_registration::create_from_data (67)"
+0x00a18340,game_init_table_2e400d8_links,world,documented,initialises 0x200 rows of 0x34 bytes at 0x2E400D8 with pointers into 0x2E468D0 / 0x2E498D0 (0x18 stride) and state 2; caller game_init_systems (67)
+0x00a52e00,script_vehicle_class_to_lua_type_eax,script,documented,"jump table maps class 0..5 to 0,1,2,3,4,5 (6 default); callers luafn_get_vehicle_type / luafn_get_char_vehicle_type (67)"
+0x00a539d0,script_lua_arg_float_opt_eax_edi,script,documented,"reads number at a Lua stack index with a default when nil (lua_tonumber, luaA_index); caller luafn_fade_out (67)"
+0x00a53c80,script_lua_arg_int_opt_a_edi,script,documented,reads integer Lua arg with default (lua_tonumber then _ftol2) and decrements the arg counter; callers luafn_ingame_effect_add/remove_trigger (67)
+0x00a53cf0,script_lua_arg_int_opt_b_edi,script,documented,"same shape as 0xA53C80; callers luafn_inv_weapon_disable_slot, luafn_inv_weapon_enable_or_disable_all_slots (67)"
+0x00a57cd0,script_object_link_into_lists_b_eax_ecx,script,documented,links node EAX into the circular list of owner ECX at head [+0x28] (links +0x64/+0x68) and copies [ecx+0xC] to [eax+0x54]; sibling of 0xA57D30 (67)
+0x00a57d30,script_object_link_into_lists_eax_ecx,script,documented,"links node EAX into two circular lists of owner ECX (heads [+0x24] via +0x68/+0x6C, [+0x1C] via +0x58/+0x5C) and copies [ecx+0xC] to [eax+0x54]; callers scrpt_pkt_sub_08 (67)"
+0x00a57d90,script_object_unlink_from_list_20_eax_ecx,script,documented,"sets [eax+0x54]=[0x33D6308] and unlinks node EAX from the circular list of owner ECX at head [+0x20] (links +0x64/+0x68); callers script_npc::dtor, security_level_instance::vf2 (67)"
+0x00a57e10,script_object_unlink_from_list_28_eax_ecx,script,documented,"sets [eax+0x54]=[0x33D6308] and unlinks node EAX from the circular list of owner ECX at head [+0x28] (links +0x68/+0x64); callers script_vehicle::dtor, security_level_instance::vf2 (67)"
+0x00a57f10,script_group_release_children_edi,script,documented,"EDI=group; clears bit1 of [+0x18] and calls vf8(0) on each child (list [+0x1C], next +0x58) whose [+0x60] bit0 is set; caller luafn_release_to_world (67)"
+0x00a580f0,script_list_2e7df0c_destroy_all,script,named,"clears heads [0x2E7DF08]/[0x2E7DF0C], calls vf1(0) on every node (next +0x30), tail-jumps to 0xA583D0; caller scrpt_pkt_sub_11 (67)"
+0x00a58680,script_list_2e7df0c_find_first_vf0_edi_b,script,documented,first node of circular list 0x2E7DF0C (next +0x30) for which vf0(node) is true (67)
+0x00a59240,script_volume_contains_obj_pos_eax_edi,script,documented,"EAX=object, EDI=volume; copies pos [+0x14..0x1C] (+const Y) and tests aabb_contains_point then bsp_point_in_volume (67)"
+0x00a592b0,script_interior_list_contains_obj_eax,script,documented,EAX=object; walks circular list 0x2529DEC (next +0x1C) and returns 1 when script_volume_contains_obj_pos (0xA59240) holds; caller luafn_character_is_in_interior (67)
+0x00a59560,script_interior_name_handles_release_edi,script,named,"releases 2 script name handles (script_name_handle_release) stored at [edi], [edi+4] when the session is hosting, sets them to -1; caller script_interior::vf1 (67)"
+0x00a5a760,script_list_2e896b4_destroy_all,script,named,"clears heads [0x2E896B0]/[0x2E896B4], calls vf1(0) on every node (next +0x8C), tail-jumps to 0xA5AA90; caller script_item::vf12 (67)"
+0x00a5ae40,script_list_2e896b4_find_first_vf0_edi_b,script,documented,first node of circular list 0x2E896B4 (next +0x8C) for which vf0(node) is true (67)
+0x00a5e340,script_list_2e95c64_find_first_vf0_edi,script,documented,first node of circular list 0x2E95C64 (next +0xD4) for which vf0(node) is true (67)
+0x00a5f060,script_navpoint_init_ecx,script,documented,"sets vtable 0xE43264 (script_navpoint) and default fields: [+0xC]=[0x33D6308], [+4]=0xA62940, [+0x15]=0xFF, zeroes [+8],[+0x10],[+0x14] (67)"
+0x00a5f6f0,script_navpoint_reference_create_ecx,script,documented,"builds the ""Navpoint"" script object via 0xA5FB70 (same shape as the ""NPCReference"" factory 0xA620A0) (67)"
+0x00a5fe20,script_list_2eff40c_collect_filtered_stack,script,documented,"walks circular list 0x2EFF40C (next at +0x58), pushes nodes accepted by 0xA25540 into a caller array {+0 flag,+4 buf,+8 max,+0xC count} (67)"
+0x00a62050,script_list_2f25254_destroy_all,script,named,"clears heads [0x2F25250]/[0x2F25254], calls vf1(0) on every node (next +0x17C), tail-jumps to 0xA62380; caller scrpt_pkt_sub_0c (67)"
+0x00a620a0,script_npc_reference_create_ecx,script,documented,"builds the ""NPCReference"" script object via 0xA625E0 and calls its vf0/vf1 init; caller 0xA62710 (67)"
+0x00a626d0,script_list_2f25254_find_by_word108_edi,script,documented,walks circular list 0x2F25254 (next +0x17C) for a node whose word [+0x108] equals word [edi]; stores it at [edi+4] (67)
+0x00a62760,script_list_2f25254_find_first_vf0_edi_d,script,documented,first node of circular list 0x2F25254 (next +0x17C) for which vf0(node) is true (fourth twin of doc 64's finders) (67)
+0x00a62f70,script_list_2f30b5c_destroy_all,script,named,"clears heads [0x2F30B58]/[0x2F30B5C], calls vf1(0) on every node (next +0x120), tail-jumps to 0xA63280; caller script_path::vf3 (67)"
+0x00a637a0,script_instance_get_pos_matrix_type_edx,script,documented,"EDX=instance (or its [+0x18] target); copies pos (+0x1C..0x24) to ECX, 9-dword matrix (+0x28) to stack arg, type [+0x4C] to stack arg (67)"
+0x00a64300,script_table_2f30b60_find_first_vf0_stack,script,documented,scans the 0x70-byte rows from 0x2F30B60 ([0x2529E00] rows) until vf0(stack obj) fails/true; callers mp activity scripts (67)
+0x00a64f40,script_list_2f3524c_destroy_all,script,named,"clears heads [0x2F35248]/[0x2F3524C], calls vf1(0) on every node (next +0x8C), tail-jumps to 0xA65270; caller script_searchlight::vf12 (67)"
+0x00a655b0,script_list_2f3524c_find_first_vf0_edi_b,script,documented,first node of circular list 0x2F3524C (next +0x8C) for which vf0(node) is true; caller searchlight_find_by_name_crc (67)

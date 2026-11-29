@@ -1,0 +1,73 @@
+address,name,subsystem,status,notes
+0x00412040,math_atanf_stack,math,named,"float wrapper around crt_ci_atan (x87 atan of the stack argument, result returned in st0) (65)"
+0x0041cb40,ai_order_record_init_eax_all_minus1,ai,documented,"fills 0x38-byte record at EAX with -1 in +0..+0x1C, +0x24, +0x28 and zero elsewhere (65)"
+0x00427580,math_float_to_half_stack,math,named,converts float (stack) to 16-bit half float; flushes to 0 below exponent -7 (65)
+0x00428e40,ai_groups_lists_init,ai,documented,only caller xtbl_load_ai_rank_attribs; clears [0xEE1868]/[0xEE186C] and links 13 nodes of 0x1C bytes at 0xEE1870 into a circular list (owner of ai_groups_release_finished list) (65)
+0x0042eea0,math_vec3_cross_ecx_stack_to_eax,math,named,"eax = ecx x stack(vec3) (standard cross product, x87) (65)"
+0x00433190,ai_order_record_init_eax_edx,ai,documented,"resets order record at EAX: +0/+0x14/+0x18=-1, copies vec3 0x252A6D0 into +8, clears +4 and +0x20, sets flag bit 2 at +0x22 (65)"
+0x00435370,ai_vehicle_assignments_lists_init,ai,documented,"only caller xtbl_load_ai_rank_attribs; memsets 0x600 bytes at 0xEE19E8, clears [0xEE19E4]/[0xEE19E0] and links the node ring at 0xEE1A00 (list used by ai_vehicle_assignments_prune) (65)"
+0x00446460,ai_round_robin_state_init,ai,documented,"only caller xtbl_load_ai_rank_attribs; sets flags 0x253B14C, zeroes 0x96 dwords at 0xEE29A8 and the round-robin counter [0xEE27E4], seeds deadline [0xE9A3EC] from game time (65)"
+0x0045da00,ai_vehicle_records_lists_init,ai,documented,only caller xtbl_load_ai_rank_attribs; links the node ring at 0x253F060 (0x28-byte nodes) and stores its head in [0xEE331C] (list used by ai_vehicle_records_prune) (65)
+0x00465a00,math_float_approach_target_ecx_current_edx_rate_stack,math,documented,"moves float [edx] toward target [ecx] by [0xE8437C]*rate (stack), clamping at the target (65)"
+0x00466010,audio_voice_set_volume_or_invalidate_edx_stack,audio,documented,"calls audio_voice_set_volume(ecx=edx, float stack); writes 0xFF into [edx] when it fails (65)"
+0x004660f0,audio_voice_play_prepared_or_invalidate_esi_stack,audio,documented,calls 0x480220 (audio_voice_play_prepared) on ESI with a float stack arg; writes 0xFF into [esi] when it fails (65)
+0x00466660,util_free_ptr_deref_eax,util,documented,calls the allocator free import [0xDB80D0] with the dword at [EAX] (65)
+0x0046f700,audio_cue_record_by_index_ax,audio,documented,ax = index into 12-byte rows at 0x2574278 (bound [0x2526ABC]); 0xFFFF returns the dword at 0x2574284 (65)
+0x00476280,audio_ambience_slot_alloc,audio,documented,"allocs a 0x8C-byte record from allocator 0x27711F8, memset, index from counter [0x2526ADC] into table 0xEE3558, +0x78=0xFFFF (65)"
+0x00476ac0,audio_emitter_set_params_ecx_edx_esi_stack,audio,documented,"stack word = emitter index (0xFFFF none) into table 0xEE3558; sets flags +0x88, two vec3 at +0x48/+0x54 from EDX/ECX, position +8 from ESI, floats +0x20..+0x40 (65)"
+0x004796a0,foley_record_alloc_hash_name_ecx_stack,audio,documented,"allocates a 0x14-byte record from allocator 0x2771278, stores string_hash_lower(name) at +0 and packs the byte stack arg into bits 12..17 of +0x10; only caller foley_parse_record (65)"
+0x00479710,audio_foley_cue_max_distance_eax_a,audio,documented,"byte-identical twin of audio_foley_cue_max_distance_eax_b; row index [eax+0x10]&0xFFF into table 0xEE9178, returns float [row+0x28] times constant 0xE5C400 (65)"
+0x00479d10,audio_foley_cue_max_distance_eax_b,audio,documented,"row index [eax+0x10]&0xFFF into table 0xEE9178, returns float [row+0x28] times constant 0xE5C400 (65)"
+0x0047a2e0,audio_foley_cue_max_distance_by_index_ax,audio,documented,"ax = index into foley cue table 0xEE7178 (bound [0x2526AF4], 0xFFFF none -> 0.0); returns max distance as in audio_foley_cue_max_distance_eax (65)"
+0x0047c1b0,util_array_for_each_call_stride,util,documented,calls thiscall callback (stack 4) for count elements (stack 3) of stride (stack 1) starting at base (stack 0) (65)
+0x0047ff10,audio_voice_slot_mark_fade_esi,audio,documented,ESI=voice handle; finds the 0x19C-byte slot in table 0xEEB8F8 (0x80 slots) and sets flag 0x400 in +0x198 unless +0x196 bit 0x80 or 0x800 set (65)
+0x00487a10,vehicle_physics_type_find_index_by_name,vehicle,documented,"string_hash_lower, linear search of pointer table 0xF52E58 (count [0x2526B64]) comparing hash at record+4; returns 16-bit index or 0; called from vehicle_info_parse_physics (65)"
+0x0048f2f0,radio_group_resolve_music_track_esi_edi,audio,documented,"allocs a 0xC-byte entry, hashes the name at [edi+0xC] and stores the audio_music_find_by_hash index (word) into it; only caller radio_groups_parse_record_2 (65)"
+0x004905c0,radio_playlist_set_tracks_by_name_eax_stack,audio,documented,"fills playlist record (table [0xF53094], 0x48-byte rows) from N name pointers at EAX via radio_track_find_by_name; used by luafn_playlist_save_list (65)"
+0x00491580,foley_collision_find_index_by_name_eax,audio,documented,"string_crc32 of name, linear search of 12-byte rows at [0xF53898] (count word [0x2526BCC]); returns index or 0xFFFF; caller weapon_info_parse_record (65)"
+0x00491950,foley_effect_find_index_by_name_eax,audio,documented,"string_crc32 of name, linear search of 12-byte rows at [0xF5389C] (count word [0x2526BD0]); returns index or 0xFFFF; caller xtbl_load_effects (65)"
+0x00494bf0,camera_mode_flags_set_by_index_eax,camera,documented,"jump table of 4 cases setting bytes [0x2526B96],[0xE99A68],[0x2526B93] (65)"
+0x0049df50,camera_forward_to_yaw_store_25f5c58,camera,documented,"builds mat33 from forward (ecx), orthonormalizes, takes yaw, stores float at [0x25F5C58], tail-jumps 0x497140 (65)"
+0x0049edb0,player_in_chunk_volume_flag8_eax,world,named,"player [0x21703D4] position (+0x14) tested with chunk_point_in_volume_flag8; returns bool, 0 without a player (65)"
+0x004a4770,table_2526c58_find_by_name_ecx_stack,world,documented,string_hash_lower of name then table_2526c58_find_by_id lookup; stack bool selects a fallback path when missing (65)
+0x004a47b0,table_2526c58_find_by_id_ecx,world,documented,searches 0x6C-byte rows of table [0x2526C58] (count [0xF5BB68]) for dword [ecx] at row+0xC; returns row or 0 (65)
+0x004a59e0,string_hash_table_init,data,named,"allocates 0xC00 + 0x3C0 bytes from allocator 0x2771278 and registers the pool named ""string_hash_table"" at 0x2612798; caller game_init_systems (65)"
+0x004a5a90,hash_table_260b644_find_value_by_name,data,documented,"string_hash_lower of name then hash_table_260b644 lookup (0x4A5F60, no insert); returns node value [node] or 0 (65)"
+0x004a5f60,hash_table_260b644_find_or_add_stack_key_flag,data,documented,"hash of key (stack 1), chain lookup in table [0x260B644] sized [0x260B648]; if flag (stack 2) set and free count [0x260B604]>0 allocates a node via 0x4A6210 (65)"
+0x004a6430,spawn_group_kind_find_by_name_edi,world,documented,stricmp of EDI against the 6 name pointers at 0xE99798; returns index or -1; used by spawn_info_groups_parse_record (65)
+0x004a6e80,spawn_info_row_find_by_name_stack,world,documented,"stricmp search of 0x674-byte rows at 0xF60D90 (count [0x2526C78], owner xtbl_load_spawn_info_ranks); returns row or 0 (65)"
+0x004b0e00,fraud_xtbl_row_find_index_by_name_stack,world,documented,stricmp search of 0x50-byte rows at [0x2526C9C] (count [0x2526C98]); -1 if absent; only caller fraud_level_instance::load_xtbl (65)
+0x004b6970,city_batch_push_entry_esi,render,documented,appends the 16-byte entry at ESI to array [0xF83B04] (count [0xF83B00]); flushes with city_batch_flush when 5 entries are queued (65)
+0x004bab10,mem_copy_0x54_bytes_ecx_to_eax,util,documented,copies 21 dwords from ECX to EAX (record copy used by chunk/effect code) (65)
+0x004bca70,bloodsplat_textures_init,effects,documented,"looks up texture ""bloodsplat01.tga"" twice (0xEC5CC8 / 0xEC5D38 materials) and clears 0xF8478C..0xF84794; caller game_init_systems (65)"
+0x004bdd40,shell_type_find_by_name_stack,weapons,documented,"stricmp search of 12-byte rows at 0xF847A8 (count [0x2526D00], table owner xtbl_load_shells); caller weapon_info_parse_record (65)"
+0x004be210,effect_object_part_defaults_init_eax,effects,documented,"resets an effect part record: flags +0=0x8002E, floats +0x5C..+0x74 from constants, +0xC4=3, +0xC8=4, vec3 0x252A6D0 copied to +0xCC (65)"
+0x004c24f0,explosions_lists_init,effects,documented,calls xtbl_load_explosions then links node rings at 0x2621F30.. and clears [0x2526D14]/[0x2526D0C]; caller game_init_systems (65)
+0x004c4170,feedback_tables_init,effects,documented,calls xtbl_load_feedback and xtbl_load_feedback_events then crc32-resolves entries of table 0xE993BC (count [0x2526D20]); caller game_init_systems (65)
+0x004c60b0,glares_release_occlusion_queries,render,documented,walks pointer slots 0xF849A8..0xF85498 calling 0xD19360 and clearing each; only caller xtbl_load_glares (65)
+0x004c6650,time_of_day_record_find_by_name,world,named,string_hash_lower then strnicmp over 0x84-byte rows at 0x263AF58 (count [0x2526D30]); -1 if absent (65)
+0x004c7510,glares_init_reset,render,documented,"sets the word at every 0x84-byte glare record to 0xFFFF and clears the 0x38-byte side records, then releases occlusion query slots 0xF849A8..; caller game_init_systems (65)"
+0x004c7570,gfx_set_color_floats_stack,render,named,four floats on stack converted with _ftol2 and passed to gfx_set_color (65)
+0x004d1c90,jump_dust_effects_init,effects,named,"effect_find_by_name for ""car_jump_dust"" and ""bike_jump_dust"" stored in [0xE9900C]/[0xE99010], links the node ring at 0xF99928; caller game_init_systems (65)"
+0x004e4f10,wind_type_find_index_by_name_stack,world,documented,stricmp search of 0x28-byte rows at [0x2526E34] (count [0x2526E2C]); returns index or 0; used by xtbl_load_wind (65)
+0x005050a0,fire_sticky_effect_hashes_init,effects,named,"string_hash_lower of ""fire_sticky"", ""fire_sticky_sm"", ""fire_sticky_sm02"" stored into 0x2659DD0..; caller game_init_systems (65)"
+0x00509650,mem_copy_0x44_bytes_ecx_to_eax,util,documented,"copies 17 dwords from ECX to EAX (x87 loads, matrix/transform record copy) (65)"
+0x00531700,player_image_find_by_name_edi,data,documented,"string_hash_lower then walks the list at [0x25273F4] (hash at +0x4C, name at +8, stricmp); used by xtbl_load_player_image_data (65)"
+0x00541da0,chunk_swap_info_find_by_id_stack,world,documented,searches 0x30-byte rows at 0x27971F0 (count [0x2527434]) for dword id (stack); returns row or 0; used by luafn_chunk_swap_sequence_start (65)
+0x00545c70,cash_sub_clamped_i64_ecx_eax_stack,progression,named,computes *eax(int64 cash clamp +-2e9 range 0x77359400/0x88CA6C00) minus *stack into [ecx]; used by crib_customization_charge and crib purchase (65)
+0x00545f10,lua_push_bool_from_byte_ptr_ecx_eax,script,documented,pushes a bool-typed value (type 1) from byte [ecx] onto the lua return stack at [eax+8]; used by luafn_* getters (65)
+0x00548330,crib_find_index_by_name,progression,named,"string_hash_lower of name, linear search of crib table [0x25274C0] (0x19C-byte rows, count [0x25274B8]); -1 when absent (65)"
+0x00549300,crib_find_by_name_hash_ecx,progression,named,"ECX points to a name hash; linear search of crib table [0x25274C0] (0x19C-byte rows, count [0x25274B8]) by row dword 0; returns row or 0 (65)"
+0x00549d10,cash_add_clamped_i64_ecx_eax_stack,progression,named,add twin of cash_sub_clamped_i64_ecx_eax_stack: [ecx] = clamp(*eax) + *stack within +-2e9 (0x77359400 / 0x88CA6C00) (65)
+0x00555d60,garage_row_find_by_field_10_14_18_esi,world,documented,"searches 0x94-byte rows at 0x2797BE0 (count [0x25274E0], owner garages_load_table) for the row whose dword +0x10, +0x14 or +0x18 equals ESI (65)"
+0x00555e20,garage_row_find_by_object_ptr_edi,world,documented,searches the same 0x94-byte garage rows for [[row+0x1C]+0x94] == EDI; returns row or 0 (65)
+0x0055f330,activity_clear_table_279a808_and_reset_slots,missions,documented,if game-mode activity object [0x2528C14] active memsets 0x258 bytes at 0x279A808 and resets 4 slots via 0x55E970 (65)
+0x00569860,hud_touch_combo_document_unload,ui,documented,"crc32_lower of ""hud_touch_combo"", finds the vint document in list [0x252A1AC] and runs vint_document_run_unload_script (65)"
+0x005bb700,diversion_triggers_update_active_by_flag_stack,missions,documented,sets [0x140A1B2]=!arg and activates/deactivates the type-7 trigger handles of table 0x140A4B0 (count [0x140A4AC]) by bit3 of [trigger+0x110] (65)
+0x005c3240,fuzz_crime_param_value_by_name,missions,named,"hashes name and searches crime param table (8-byte rows at [[crime+0x20]+0x6C]); logs ""FUZZ: Unknown parameter for this crime: %s"" when missing; returns float (65)"
+0x005df0e0,fight_club_fighter_group_init_ecx_stack,missions,documented,"clears the group via fight_club_fighter_group_clear then sets byte 0=1, sprintf name (stack) at +1, zeroes +0x44 and +0x148 (65)"
+0x005e6b20,math_vec3_equal_ecx_edx,math,named,true if all three floats of vec3 at ECX and EDX compare equal (65)
+0x005feac0,pushback_hood_entry_find_by_handle_ecx_esi,missions,documented,searches 0x24-byte entries at [esi+0x1288] (count [esi+0x133C]) for the handle whose first dword equals [ecx]; returns entry or 0 (65)
+0x00600990,pushback_hood_triggers_set_active_stack,missions,documented,"walks the 0x24-byte handle entries at [obj+0x129C] (count [obj+0x133C]), type-7 objects (triggers) activated/deactivated via 0xA6BCE0/0xA6BD60 by bool stack arg (65)"
+0x006052e0,hud_cash_message_slot_update_ecx_stack,ui,documented,"slot index ecx (clamped to 9), handle ptr stack1, last-index ptr stack2; creates/hides/updates a cash message via 0x79A810 finder (65)"
+0x006097c0,xtbl_driver_bailout_field_18_get_eax,missions,documented,returns dword [eax+0x18] of the driver-bailout info record; single caller xtbl_load_driver_bailout (65)
