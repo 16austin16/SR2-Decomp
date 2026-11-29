@@ -466,10 +466,39 @@ macro_rules! lookup_entry {
 }
 
 // 0xB933E0 (EAX = &value), 0xB93420 (EAX = &value)
-lookup_entry!(bitmap_of_value_entry, bitmap_of_value_thunk, BITMAP_OF_VALUE, eax, bitmap_of_value);
-lookup_entry!(font_of_value_entry, font_of_value_thunk, FONT_OF_VALUE, eax, font_of_value);
+/// 0xB933E0: a tag-9 value's handle goes through ECX; once the index is in range EDX is the hit mask.
+extern "C" fn bitmap_of_value_entry(r: &mut Pushad, _: *const u32) {
+    let p = *r;
+    let eax = checked_eax(BITMAP_OF_VALUE, &p, 0, unsafe { bitmap_of_value(p.eax) });
+    r.eax = eax;
+    unsafe {
+        if rd(p.eax as usize) == 9 {
+            let h = rd(p.eax as usize + 4);
+            r.ecx = h;
+            if h != 0 && (h & 0xFFFF) < 0xF0 {
+                r.edx = if eax != 0 { u32::MAX } else { 0 };
+            }
+        }
+    }
+}
+regs_thunk!(bitmap_of_value_thunk, bitmap_of_value_entry);
+/// 0xB93420: a tag-0xA value's record pointer goes to ECX and the masked result to EDX (= EAX).
+extern "C" fn font_of_value_entry(r: &mut Pushad, _: *const u32) {
+    let p = *r;
+    let eax = checked_eax(FONT_OF_VALUE, &p, 0, unsafe { font_of_value(p.eax) });
+    r.eax = eax;
+    unsafe {
+        if rd(p.eax as usize) == 0xA {
+            let h = rd(p.eax as usize + 4);
+            if h != 0 && (h & 0xFFFF) < 0xA {
+                r.ecx = FONTS + (h & 0xFFFF) * 0x1C;
+                r.edx = eax;
+            }
+        }
+    }
+}
+regs_thunk!(font_of_value_thunk, font_of_value_entry);
 // 0xB9BE50, 0xB9B860, 0xBA0540, 0xB95220, 0xB91C60 (ECX = handle)
-lookup_entry!(bitmap_by_handle_entry, bitmap_by_handle_thunk, BITMAP_BY_HANDLE, ecx, bitmap_by_handle);
 /// The handle lookups that end `setne dl / sub edx, 1 / and eax, edx`: EDX = 0xFFFFFFFF on a hit and
 /// 0 on a miss once the index is in range (a zero handle or an index out of range leaves EDX).
 macro_rules! handle_entry {
@@ -487,7 +516,8 @@ macro_rules! handle_entry {
 }
 handle_entry!(font_by_handle_entry, font_by_handle_thunk, FONT_BY_HANDLE, font_by_handle, 0xA);
 handle_entry!(sound_by_handle_entry, sound_by_handle_thunk, SOUND_BY_HANDLE, sound_by_handle, 0x32);
-lookup_entry!(dataitem_by_handle_entry, dataitem_by_handle_thunk, DATAITEM_BY_HANDLE, ecx, dataitem_by_handle);
+handle_entry!(bitmap_by_handle_entry, bitmap_by_handle_thunk, BITMAP_BY_HANDLE, bitmap_by_handle, 0xF0);
+handle_entry!(dataitem_by_handle_entry, dataitem_by_handle_thunk, DATAITEM_BY_HANDLE, dataitem_by_handle, 0x80);
 handle_entry!(lua_call_by_handle_entry, lua_call_by_handle_thunk, LUA_CALL_BY_HANDLE, lua_call_by_handle, 0x20);
 
 // --- 0xB9B890 vint_font_find_by_platform_id (EDX = platform id -> EAX) ----------------------------
@@ -519,37 +549,38 @@ regs_thunk!(font_by_platform_thunk, font_by_platform_entry);
 
 // --- by-name finders: crc32 then a ring walk ------------------------------------------------------
 
-/// `string_crc32_lower(name)` (the original, by address), then a walk of the ring at `head`
-/// (read once; stops on coming round to it or on a null link) comparing the dword at `hoff`.
-/// A null name gives 0; a zero hash gives 0 unless `zero_hash_ok` (the documents compare it).
-unsafe fn find_by_name(name: u32, head: usize, hoff: u32, next: u32, zero_hash_ok: bool) -> u32 {
+/// 0xB951E0 with its exit registers: a null name leaves everything alone; else the hash call (with
+/// the caller's registers) leaves its ECX / EDX; the ring head then goes to ECX and EDX, and ECX walks
+/// the ring (a hit leaves ECX = the node, a miss the head or 0).
+unsafe fn dataitem_by_name(name: u32, p: &Pushad, g: &mut Regs) -> u32 {
     unsafe {
+        *g = Regs::of(p);
         if name == 0 {
             return 0;
         }
-        let hash = call_regs(STRING_CRC32_LOWER, 0, name, 0, 0, 0, &[]);
-        if hash == 0 && !zero_hash_ok {
+        call_full(STRING_CRC32_LOWER, g, 0);
+        let hash = g.eax;
+        if hash == 0 {
             return 0;
         }
-        let first = rd(head);
-        if first == 0 {
+        let head = rd(0x0252_A1F4);
+        g.edx = head;
+        g.ecx = head;
+        if head == 0 {
             return 0;
         }
-        let mut n = first;
+        let mut n = head;
         loop {
-            if rd(n.wrapping_add(hoff) as usize) == hash {
+            if rd(n as usize + 0x10) == hash {
                 return n;
             }
-            n = rd(n.wrapping_add(next) as usize);
-            if n == first || n == 0 {
+            n = rd(n as usize + 0xC);
+            g.ecx = n;
+            if n == head || n == 0 {
                 return 0;
             }
         }
     }
-}
-
-unsafe fn dataitem_by_name(name: u32) -> u32 {
-    unsafe { find_by_name(name, 0x0252_A1F4, 0x10, 0xC, false) }
 }
 // 0xB8B3F0, 0xB91C20, 0xB951E0 (ECX = name)
 
@@ -625,7 +656,15 @@ extern "C" fn lua_call_by_name_entry(r: &mut Pushad, _: *const u32) {
     r.edx = edx;
 }
 regs_thunk!(lua_call_by_name_thunk, lua_call_by_name_entry);
-lookup_entry!(dataitem_by_name_entry, dataitem_by_name_thunk, DATAITEM_BY_NAME, ecx, dataitem_by_name);
+extern "C" fn dataitem_by_name_entry(r: &mut Pushad, _: *const u32) {
+    let p = *r;
+    let mut g = Regs::of(&p);
+    let eax = unsafe { dataitem_by_name(p.ecx, &p, &mut g) };
+    r.eax = checked_eax(DATAITEM_BY_NAME, &p, 0, eax);
+    r.ecx = g.ecx;
+    r.edx = g.edx;
+}
+regs_thunk!(dataitem_by_name_thunk, dataitem_by_name_entry);
 
 // --- 0xB93920 vint_value_equals (EAX = &a, EDX = &b -> AL) ----------------------------------------
 
@@ -759,7 +798,13 @@ unsafe fn value_init(v: u32, ty: u32) -> u32 {
 
 extern "C" fn value_init_entry(r: &mut Pushad, _: *const u32) {
     let p = *r;
+    let empty = unsafe { rd(p.eax as usize) } == 0;
     r.eax = checked_writer(VALUE_INIT, &p, 0, &[(p.eax as usize, 16)], || unsafe { value_init(p.eax, p.ecx) });
+    // `xor edx, edx` first; `add ecx, -1` (the table index) only on an empty value.
+    r.edx = 0;
+    if empty {
+        r.ecx = p.ecx.wrapping_sub(1);
+    }
 }
 regs_thunk!(value_init_thunk, value_init_entry);
 
@@ -1227,9 +1272,11 @@ fn checked_writer2(id: usize, p: &Pushad, a1: u32, a2: u32, ranges: &[(usize, us
 /// Tags 0 / 1: tag 1 and store; 2: store only; 3: `fild` (the int as a float); 8: rebind the
 /// callback handle (release the old one by `callback_find` + `callback_release`, count the new
 /// one, or zero the payload if it is unknown); every other tag untouched. EAX = &value.
-unsafe fn set_int(v: u32, x: u32) -> u32 {
+unsafe fn set_int(v: u32, x: u32, p: &Pushad, g: &mut Regs) -> u32 {
     unsafe {
         let a = v as usize;
+        *g = Regs::of(p);
+        g.eax = rd(a); // `mov eax, [esi]`
         match rd(a) {
             0 | 1 => {
                 wd(a, 1);
@@ -1239,12 +1286,21 @@ unsafe fn set_int(v: u32, x: u32) -> u32 {
             3 => wf(a + 4, (x as i32 as f64) as f32),
             8 => {
                 let cur = rd(a + 4);
+                g.edx = cur; // `mov edx, [esi + 4]`
                 if cur != x {
-                    let old = call_regs(CALLBACK_FIND, 0, 0, cur, v, x, &[]);
+                    // ESI = &value and EDI = the new handle reach the callbacks; the callees'
+                    // ECX / EDX outputs are what the original returns with.
+                    g.esi = v;
+                    g.edi = x;
+                    call_full(CALLBACK_FIND, g, 0);
+                    let old = g.eax;
                     if old != 0 {
-                        call_regs(CALLBACK_RELEASE_FN, old, old, cur, v, x, &[]);
+                        g.ecx = old;
+                        call_full(CALLBACK_RELEASE_FN, g, 0);
                     }
-                    let new = call_regs(CALLBACK_FIND, 0, 0, x, v, x, &[]);
+                    g.edx = x;
+                    call_full(CALLBACK_FIND, g, 0);
+                    let new = g.eax;
                     if new != 0 {
                         wd(a + 4, x);
                         wd(new as usize + 0x1C, rd(new as usize + 0x1C).wrapping_add(1));
@@ -1263,16 +1319,19 @@ extern "C" fn set_int_entry(r: &mut Pushad, args: *const u32) {
     let p = *r;
     let x = unsafe { *args };
     let v = p.esi;
+    let mut g = Regs::of(&p);
     r.eax = if window_open(P_SET_INT) {
         if unsafe { rd(v as usize) } == 8 {
             br(P_SET_INT, 0);
-            unsafe { set_int(v, x) }
+            unsafe { set_int(v, x, &p, &mut g) }
         } else {
-            checked_writer(P_SET_INT, &p, x, &[(v as usize, 16)], || unsafe { set_int(v, x) })
+            checked_writer(P_SET_INT, &p, x, &[(v as usize, 16)], || unsafe { set_int(v, x, &p, &mut g) })
         }
     } else {
-        unsafe { set_int(v, x) }
+        unsafe { set_int(v, x, &p, &mut g) }
     };
+    r.ecx = g.ecx;
+    r.edx = g.edx;
 }
 regs_thunk!(set_int_thunk, set_int_entry, "ret 4");
 
@@ -1282,9 +1341,14 @@ regs_thunk!(set_int_thunk, set_int_entry, "ret 4");
 /// 2^32 when negative); 9 / 10 / 11: look the record up first (unknown: zero the payload without
 /// releasing the old one), release the old handle, count the new record and store the handle;
 /// every other tag untouched.
-unsafe fn set_handle(v: u32, h: u32, edi0: u32) -> u32 {
+unsafe fn set_handle(v: u32, h: u32, p: &Pushad, g: &mut Regs) -> u32 {
     unsafe {
         let a = v as usize;
+        // The original loads EBX = &value and EBP = handle first; the callees see these registers
+        // and leave their own ECX / EDX behind.
+        *g = Regs::of(p);
+        g.ebx = v;
+        g.ebp = h;
         match rd(a) {
             0 | 2 => {
                 wd(a + 4, h);
@@ -1293,31 +1357,43 @@ unsafe fn set_handle(v: u32, h: u32, edi0: u32) -> u32 {
             1 => wd(a + 4, h),
             3 => wf(a + 4, (h as f64) as f32),
             9 => {
-                let rec = bitmap_by_handle(h);
+                g.ecx = h;
+                call_full(0x00B9_BE50, g, 0);
+                let rec = g.eax;
+                g.edi = rec;
                 if rec == 0 {
                     wd(a + 4, 0);
                 } else {
-                    call_regs(BITMAP_RELEASE_FIELD, rec, h, 0, v + 4, rec, &[]);
+                    g.esi = v + 4;
+                    call_full(BITMAP_RELEASE_FIELD, g, 0);
                     wd(rec as usize + 0x18, rd(rec as usize + 0x18).wrapping_add(1));
                     wd(a + 4, h);
                 }
             }
             10 => {
-                let rec = font_by_handle(h);
+                g.ecx = h;
+                call_full(0x00B9_B860, g, 0);
+                let rec = g.eax;
+                g.esi = rec;
                 if rec == 0 {
                     wd(a + 4, 0);
                 } else {
-                    call_regs(FONT_RELEASE_FIELD, rec, h, 0, rec, v + 4, &[]);
+                    g.edi = v + 4;
+                    call_full(FONT_RELEASE_FIELD, g, 0);
                     wd(rec as usize + 0x10, rd(rec as usize + 0x10).wrapping_add(1));
                     wd(a + 4, h);
                 }
             }
             11 => {
-                let rec = sound_by_handle(h);
+                g.ecx = h;
+                call_full(0x00BA_0540, g, 0);
+                let rec = g.eax;
+                g.esi = rec;
                 if rec == 0 {
                     wd(a + 4, 0);
                 } else {
-                    call_regs(SOUND_RELEASE_HANDLE, rec, rd(a + 4), 0, rec, edi0, &[]);
+                    g.ecx = rd(a + 4);
+                    call_full(SOUND_RELEASE_HANDLE, g, 0);
                     wd(rec as usize + 0xC, rd(rec as usize + 0xC).wrapping_add(1));
                     wd(a + 4, h);
                 }
@@ -1331,17 +1407,20 @@ unsafe fn set_handle(v: u32, h: u32, edi0: u32) -> u32 {
 extern "C" fn set_handle_entry(r: &mut Pushad, args: *const u32) {
     let p = *r;
     let (v, h) = unsafe { (*args, *args.add(1)) };
+    let mut g = Regs::of(&p);
     r.eax = if window_open(P_SET_HANDLE) {
         let tag = unsafe { rd(v as usize) };
         if (9..=11).contains(&tag) {
             br(P_SET_HANDLE, (tag - 9) as usize);
-            unsafe { set_handle(v, h, p.edi) }
+            unsafe { set_handle(v, h, &p, &mut g) }
         } else {
-            checked_writer2(P_SET_HANDLE, &p, v, h, &[(v as usize, 16)], || unsafe { set_handle(v, h, p.edi) })
+            checked_writer2(P_SET_HANDLE, &p, v, h, &[(v as usize, 16)], || unsafe { set_handle(v, h, &p, &mut g) })
         }
     } else {
-        unsafe { set_handle(v, h, p.edi) }
+        unsafe { set_handle(v, h, &p, &mut g) }
     };
+    r.ecx = g.ecx;
+    r.edx = g.edx;
 }
 regs_thunk!(set_handle_thunk, set_handle_entry, "ret 8");
 
@@ -1351,9 +1430,14 @@ regs_thunk!(set_handle_thunk, set_handle_entry, "ret 8");
 /// dwords copied, nothing when unknown); 9 / 10 / 11: release the old resource, acquire by name
 /// and store its handle (0 when unknown; the sound's old handle is released but not cleared
 /// first); every other tag untouched.
-unsafe fn set_name(v: u32, s: u32, edi0: u32) -> u32 {
+unsafe fn set_name(v: u32, s: u32, p: &Pushad, g: &mut Regs) -> u32 {
     unsafe {
         let a = v as usize;
+        // EBX = &value, EBP = the name, EAX = the tag: the registers the callees see.
+        *g = Regs::of(p);
+        g.ebx = v;
+        g.ebp = s;
+        g.eax = rd(a);
         match rd(a) {
             0 => {
                 wd(a, 4);
@@ -1361,27 +1445,53 @@ unsafe fn set_name(v: u32, s: u32, edi0: u32) -> u32 {
             }
             4 => wd(a + 4, s),
             6 => {
-                let c = call_regs(COLOR_BY_NAME, s, 0, 0, 0, 0, &[]) as usize;
+                g.eax = s;
+                call_full(COLOR_BY_NAME, g, 0);
+                let c = g.eax as usize;
                 if c != 0 {
-                    wd(a + 4, rd(c));
-                    wd(a + 8, rd(c + 4));
-                    wd(a + 12, rd(c + 8));
+                    g.ecx = rd(c);
+                    wd(a + 4, g.ecx);
+                    g.edx = rd(c + 4);
+                    wd(a + 8, g.edx);
+                    g.eax = rd(c + 8);
+                    wd(a + 12, g.eax);
                 }
             }
             9 => {
-                call_regs(BITMAP_RELEASE_FIELD, 9, 0, 0, v + 4, edi0, &[]);
-                let rec = call_regs(BITMAP_ACQUIRE_FN, 0, 0, 0, v + 4, edi0, &[s]);
-                wd(a + 4, if rec != 0 { rd(rec as usize + 0x14) } else { 0 });
+                g.esi = v + 4;
+                call_full(BITMAP_RELEASE_FIELD, g, 0);
+                call_full(BITMAP_ACQUIRE_FN, g, s);
+                let rec = g.eax;
+                if rec != 0 {
+                    g.ecx = rd(rec as usize + 0x14);
+                    wd(a + 4, g.ecx);
+                } else {
+                    wd(a + 4, 0);
+                }
             }
             10 => {
-                call_regs(FONT_RELEASE_FIELD, 10, 0, 0, 0, v + 4, &[]);
-                let rec = call_regs(FONT_ACQUIRE_FN, 0, 0, 0, 0, v + 4, &[s]);
-                wd(a + 4, if rec != 0 { rd(rec as usize + 8) } else { 0 });
+                g.edi = v + 4;
+                call_full(FONT_RELEASE_FIELD, g, 0);
+                call_full(FONT_ACQUIRE_FN, g, s);
+                let rec = g.eax;
+                if rec != 0 {
+                    g.eax = rd(rec as usize + 8);
+                    wd(a + 4, g.eax);
+                } else {
+                    wd(a + 4, 0);
+                }
             }
             11 => {
-                call_regs(SOUND_RELEASE_HANDLE, 11, rd(a + 4), 0, 0, edi0, &[]);
-                let rec = call_regs(SOUND_ACQUIRE_FN, 0, 0, 0, 0, edi0, &[s]);
-                wd(a + 4, if rec != 0 { rd(rec as usize + 8) } else { 0 });
+                g.ecx = rd(a + 4);
+                call_full(SOUND_RELEASE_HANDLE, g, 0);
+                call_full(SOUND_ACQUIRE_FN, g, s);
+                let rec = g.eax;
+                if rec != 0 {
+                    g.edx = rd(rec as usize + 8);
+                    wd(a + 4, g.edx);
+                } else {
+                    wd(a + 4, 0);
+                }
             }
             _ => {}
         }
@@ -1392,17 +1502,20 @@ unsafe fn set_name(v: u32, s: u32, edi0: u32) -> u32 {
 extern "C" fn set_name_entry(r: &mut Pushad, args: *const u32) {
     let p = *r;
     let (v, s) = unsafe { (*args, *args.add(1)) };
+    let mut g = Regs::of(&p);
     r.eax = if window_open(P_SET_NAME) {
         let tag = unsafe { rd(v as usize) };
         if matches!(tag, 6 | 9 | 10 | 11) {
             br(P_SET_NAME, match tag { 6 => 0, 9 => 1, 10 => 2, _ => 3 });
-            unsafe { set_name(v, s, p.edi) }
+            unsafe { set_name(v, s, &p, &mut g) }
         } else {
-            checked_writer2(P_SET_NAME, &p, v, s, &[(v as usize, 16)], || unsafe { set_name(v, s, p.edi) })
+            checked_writer2(P_SET_NAME, &p, v, s, &[(v as usize, 16)], || unsafe { set_name(v, s, &p, &mut g) })
         }
     } else {
-        unsafe { set_name(v, s, p.edi) }
+        unsafe { set_name(v, s, &p, &mut g) }
     };
+    r.ecx = g.ecx;
+    r.edx = g.edx;
 }
 regs_thunk!(set_name_thunk, set_name_entry, "ret 8");
 
@@ -1559,14 +1672,19 @@ unsafe fn bitmap_release_field(f: u32, edi: u32) -> u32 {
 
 /// 0xB92DD0 (EDI = &handle field): a valid font handle (16-bit index below 10) releases the
 /// record through 0xB9B8C0; the field is zeroed either way.
-unsafe fn font_release_field(f: u32) -> u32 {
+unsafe fn font_release_field(f: u32, p: &Pushad, g: &mut Regs) -> u32 {
     unsafe {
         let h = rd(f as usize);
         let mut eax = h;
+        *g = Regs::of(p);
+        g.eax = h;
         if h != 0 && (h & 0xFFFF) < 0xA {
+            g.ecx = h & 0xFFFF; // `movzx ecx, ax`
             let rec = font_by_handle(h);
             if rec != 0 {
-                eax = call_regs(FONT_RECORD_RELEASE, h, h & 0xFFFF, 0, rec, f, &[]);
+                g.esi = rec;
+                call_full(FONT_RECORD_RELEASE, g, 0);
+                eax = g.eax;
             }
         }
         wd(f as usize, 0);
@@ -1614,17 +1732,20 @@ regs_thunk!(bitmap_release_thunk, bitmap_release_entry);
 extern "C" fn font_release_entry(r: &mut Pushad, _: *const u32) {
     let p = *r;
     let f = p.edi;
+    let mut g = Regs::of(&p);
     r.eax = if window_open(P_FONT_RELEASE) {
         let valid = unsafe { let h = rd(f as usize); h != 0 && (h & 0xFFFF) < 0xA && font_by_handle(h) != 0 };
         if valid {
             br(P_FONT_RELEASE, 0);
-            unsafe { font_release_field(f) }
+            unsafe { font_release_field(f, &p, &mut g) }
         } else {
-            checked_writer(P_FONT_RELEASE, &p, 0, &[(f as usize, 4)], || unsafe { font_release_field(f) })
+            checked_writer(P_FONT_RELEASE, &p, 0, &[(f as usize, 4)], || unsafe { font_release_field(f, &p, &mut g) })
         }
     } else {
-        unsafe { font_release_field(f) }
+        unsafe { font_release_field(f, &p, &mut g) }
     };
+    r.ecx = g.ecx;
+    r.edx = g.edx;
 }
 regs_thunk!(font_release_thunk, font_release_entry);
 

@@ -1027,17 +1027,27 @@ extern "C" fn marker_free_entry(r: &mut Pushad, _: *const u32) {
 }
 regs_thunk!(marker_free_thunk, marker_free_entry);
 
-// 0x5DF120 fight_club_fighter_group_clear (stdcall group*)
-extern "system" fn fighter_clear(g: u32) {
+// 0x5DF120 fight_club_fighter_group_clear (stdcall group*): `call [[obj] + 0xC]` on every fighter, then the three
+// resets. The registers flow through the calls as in the original (ECX = the object, EAX = its vtable, EDX = the
+// method; EAX / ECX / EDX end as the last callee leaves them; ESI / EDI / EBP are saved and restored).
+extern "C" fn fighter_clear_entry(r: &mut Pushad, a: *const u32) {
     hit(5);
     unsafe {
-        let g = g as usize;
+        let g = *a as usize;
+        let mut st = crate::port_hot57a::R7 { eax: r.eax, ecx: r.ecx, edx: r.edx, ebx: r.ebx, esi: 0, edi: r.edi, ebp: g as u32 };
         if (rd(g + 0x148) as i32) > 0 {
-            let mut i = 0usize;
+            let mut i = 0u32;
+            let mut edi = g + 0x48;
             loop {
                 hit(6);
-                vcall(rd(g + 0x48 + 4 * i), 3, &[]);
+                st.ecx = rd(edi);
+                st.eax = rd(st.ecx as usize);
+                st.edx = rd(st.eax as usize + 0xC);
+                st.esi = i;
+                st.edi = edi as u32;
+                crate::port_hot57a::call_all(st.edx as usize, &mut st, &[], false);
                 i += 1;
+                edi += 4;
                 if (i as i32) >= (rd(g + 0x148) as i32) {
                     break;
                 }
@@ -1046,8 +1056,12 @@ extern "system" fn fighter_clear(g: u32) {
         wb(g, 0);
         wd(g + 0x44, 0);
         wd(g + 0x148, 0);
+        r.eax = st.eax;
+        r.ecx = st.ecx;
+        r.edx = st.edx;
     }
 }
+regs_thunk!(fighter_clear, fighter_clear_entry, "ret 4");
 
 /// The current activity's level instance, or 0.
 #[allow(dead_code)]
@@ -1350,24 +1364,33 @@ diversion_fwd!(d_ev13, d_ev13_e, 60, 0x20, 5, true, Some(2));
 // 0x603800 game_mode_diversion_time_step (float dt)
 diversion_fwd!(d_time_step, d_time_step_e, 62, 0xC, 1, true, Some(0));
 
-// 0x603570 game_mode_diversion_reset: type vf1 on every enabled diversion type
-extern "C" fn d_reset() {
+// 0x603570 game_mode_diversion_reset: type vf1 on every enabled diversion type (the registers flow through the
+// calls as in the original: ECX = the type, EAX = its vtable, EDX = the method, ESI = the slot pointer)
+extern "C" fn d_reset_entry(r: &mut Pushad, _: *const u32) {
     hit(64);
     unsafe {
+        let mut st = crate::port_hot57a::R7 { eax: r.eax, ecx: r.ecx, edx: r.edx, ebx: r.ebx, esi: 0, edi: r.edi, ebp: r.ebp };
         let mut p = 0x0140_B168usize;
         loop {
-            let t = rd(p);
-            if rb(t as usize + 0x14) != 0 {
+            st.ecx = rd(p);
+            if rb(st.ecx as usize + 0x14) != 0 {
                 hit(65);
-                vcall(t, 1, &[]);
+                st.eax = rd(st.ecx as usize);
+                st.edx = rd(st.eax as usize + 4);
+                st.esi = p as u32;
+                crate::port_hot57a::call_all(st.edx as usize, &mut st, &[], false);
             }
             p += 4;
             if p >= 0x0140_B1FC {
                 break;
             }
         }
+        r.eax = st.eax;
+        r.ecx = st.ecx;
+        r.edx = st.edx;
     }
 }
+regs_thunk!(d_reset, d_reset_entry);
 
 // --- install ----------------------------------------------------------------------------------------
 

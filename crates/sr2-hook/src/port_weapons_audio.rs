@@ -157,6 +157,47 @@ unsafe fn call_full(f: usize, r: &mut Regs, arg: u32, want_st0: bool) -> f64 {
 }
 
 #[repr(C)]
+struct Block3 {
+    f: u32,
+    r: Regs,
+    arg: [u32; 3],
+    esp: u32,
+}
+
+/// `call_full` for a callee with three stack arguments of which it pops 0..3 (the block pointer is kept in
+/// five stack copies, so one offset finds it again whatever the callee popped).
+unsafe fn call_full3(f: usize, r: &mut Regs, arg: [u32; 3]) {
+    let mut b = Block3 { f: f as u32, r: *r, arg, esp: 0 };
+    unsafe {
+        std::arch::asm!(
+            "push ebp", "push ebx", "push esi", "push edi",
+            "mov [eax + 44], esp",
+            "push eax", "push eax", "push eax", "push eax", "push eax",
+            "push dword ptr [eax]",
+            "push dword ptr [eax + 40]",
+            "push dword ptr [eax + 36]",
+            "push dword ptr [eax + 32]",
+            "mov ecx, [eax + 8]", "mov edx, [eax + 12]", "mov ebx, [eax + 16]",
+            "mov esi, [eax + 20]", "mov edi, [eax + 24]", "mov ebp, [eax + 28]",
+            "mov eax, [eax + 4]",
+            "call dword ptr [esp + 12]",
+            "push ebx",
+            "mov ebx, [esp + 20]",
+            "mov [ebx + 4], eax", "mov [ebx + 8], ecx", "mov [ebx + 12], edx",
+            "mov [ebx + 20], esi", "mov [ebx + 24], edi", "mov [ebx + 28], ebp",
+            "pop dword ptr [ebx + 16]",
+            "mov esp, [ebx + 44]",
+            "pop edi", "pop esi", "pop ebx", "pop ebp",
+            inout("eax") &mut b as *mut Block3 => _,
+            lateout("ecx") _,
+            lateout("edx") _,
+            clobber_abi("C"),
+        );
+    }
+    *r = b.r;
+}
+
+#[repr(C)]
 #[allow(dead_code)] // fields are used by the asm only
 struct Block2 {
     f: u32,
@@ -628,16 +669,6 @@ unsafe fn store_scan(store: u32, hash: u32) -> Option<u32> {
     unsafe { store_scan_regs(store, hash).found }
 }
 
-/// ammo_store_count's result: the entry's +4, 0 when absent.
-unsafe fn store_count(store: u32, hash: u32) -> u32 {
-    unsafe {
-        match store_scan(store, hash) {
-            Some(e) if e != 0 => rd(e as usize + 4),
-            _ => 0,
-        }
-    }
-}
-
 /// What the three store scans (0xB68EB0 / 0xB68CE0 / 0xB68F60) leave behind: the count `n` (EDX
 /// at the start), the entry index `i` reached, ECX (the entry pointer reached, or the store
 /// pointer when the count is not positive) and the found entry.
@@ -752,25 +783,39 @@ regs_thunk!(store_capacity_thunk, store_capacity_entry);
 /// 0 without an instance; the ammo type is info (+8) +0xD8 for alt, else +0xD4; no type gives the
 /// clip +0x10, else clip + the store's count of the type's hash (type +4). The alt path still
 /// adds the primary clip (+0x10), as the original does.
-unsafe fn total_ammo(inst: u32, store: u32, alt: u8) -> u32 {
+unsafe fn total_ammo(p: &Pushad, store: u32, alt: u8, x: &mut Regs) -> u32 {
     unsafe {
-        if inst == 0 {
+        *x = Regs::of(p);
+        if p.esi == 0 {
+            x.eax = 0;
             return 0;
         }
-        let info = rd(inst as usize + 8);
+        let info = rd(p.esi as usize + 8);
         let ty = rd(info as usize + if alt != 0 { 0xD8 } else { 0xD4 });
+        x.eax = ty;
         if ty == 0 {
-            return rd(inst as usize + 0x10);
+            x.ecx = 0;
+            x.eax = rd(p.esi as usize + 0x10);
+            return x.eax;
         }
-        let n = store_count(store, rd(ty as usize + 4));
-        rd(inst as usize + 0x10).wrapping_add(n)
+        x.ecx = store;
+        x.edi = rd(ty as usize + 4);
+        call_full(0x00B6_8EB0, x, 0, false);
+        x.ecx = x.eax;
+        x.eax = rd(p.esi as usize + 0x10).wrapping_add(x.ecx);
+        x.edi = p.edi;
+        x.eax
     }
 }
 
 extern "C" fn total_ammo_entry(r: &mut Pushad, args: *const u32) {
     let p = *r;
     let (store, alt) = unsafe { (*args, *args.add(1)) };
-    let ours = unsafe { total_ammo(p.esi, store, alt as u8) };
+    let mut x = Regs::of(&p);
+    let ours = unsafe { total_ammo(&p, store, alt as u8, &mut x) };
+    r.ecx = x.ecx;
+    r.edx = x.edx;
+    r.edi = x.edi;
     let Some((n, orig)) = shadowing(TOTAL_AMMO) else {
         r.eax = ours;
         return;
@@ -1000,43 +1045,52 @@ fn shadow_st0(id: usize, p: &Pushad, ours: f32) -> f32 {
 /// before the head of the free list (0x22D7BC4), in the original's order of reads and writes
 /// (so the aliasing cases come out the same, including the fault when the node is the free head).
 unsafe fn instance_free(node: u32) -> (u32, u32) {
+    // every access is volatile: the original's loads and stores happen in this order, faults included
+    unsafe fn v_rd(p: usize) -> u32 {
+        unsafe { std::ptr::read_volatile(p as *const u32) }
+    }
+    unsafe fn v_wr(p: usize, v: u32) {
+        unsafe { std::ptr::write_volatile(p as *mut u32, v) }
+    }
     unsafe {
         let n = node as usize;
         let mut skip_unlink = false;
-        if rd(INST_LIVE) == node {
-            let next = rd(n + 4);
+        if v_rd(INST_LIVE) == node {
+            let next = v_rd(n + 4);
             if next == node {
-                wd(INST_LIVE, 0);
+                v_wr(INST_LIVE, 0);
                 skip_unlink = true;
             } else {
-                wd(INST_LIVE, next);
+                v_wr(INST_LIVE, next);
             }
         }
         if !skip_unlink {
-            let prev = rd(n);
+            let prev = v_rd(n);
             if prev != 0 {
-                wd(prev as usize + 4, rd(n + 4));
+                let t = v_rd(n + 4);
+                v_wr(prev as usize + 4, t);
             }
-            let next = rd(n + 4);
+            let next = v_rd(n + 4);
             if next != 0 {
-                wd(next as usize, rd(n));
+                let t = v_rd(n);
+                v_wr(next as usize, t);
             }
         }
-        let f = rd(INST_FREE);
-        wd(n, 0);
-        wd(n + 4, 0);
+        let f = v_rd(INST_FREE);
+        v_wr(n, 0);
+        v_wr(n + 4, 0);
         if f == 0 {
-            wd(n + 4, node);
-            wd(n, node);
-            wd(INST_FREE, node);
+            v_wr(n + 4, node);
+            v_wr(n, node);
+            v_wr(INST_FREE, node);
             (0, 0)
         } else {
-            let fp = rd(f as usize);
-            wd(n, fp);
-            wd(n + 4, f);
-            let fp2 = rd(f as usize);
-            wd(fp2 as usize + 4, node);
-            wd(f as usize, node);
+            let fp = v_rd(f as usize);
+            v_wr(n, fp);
+            v_wr(n + 4, f);
+            let fp2 = v_rd(f as usize);
+            v_wr(fp2 as usize + 4, node);
+            v_wr(f as usize, node);
             (f, fp2)
         }
     }
@@ -2471,18 +2525,6 @@ params_port!(pi_3d_variant_ext_entry, pi_3d_variant_ext_thunk, PI_3D_VARIANT_EXT
 
 // --- 0x47F080 audio_pause_all / 0x47F170 audio_resume_all / 0x47F020 audio_voices_fade_out_all -----
 
-/// The vtable call on the master voice object: this = [0xF52E30], ECX = its vtable, EDX = vtable
-/// +0x28, stdcall (this, f32 volume, 0). Returns the callee's EAX.
-unsafe fn master_volume_call(volume_bits: u32, set_flag: impl FnOnce(), esi: u32, edi: u32) -> u32 {
-    unsafe {
-        let e = rd(MASTER_VOICE);
-        let c = rd(e as usize);
-        let d = rd(c as usize + 0x28);
-        set_flag();
-        call_regs(d as usize, e, c, d, esi, edi, &[e, volume_bits, 0])
-    }
-}
-
 /// The pause loop over the slots: for every in-use slot the pause bit 0x2000 of +0x198 is set
 /// (after the 0x4000 bit is cleared and written back) unless +0x196 has 0x40 or the +0x194 bit 0
 /// (category -1) / bit 0 of the earlier +0x194 word (other categories) is set; a slot with +0x194
@@ -2541,32 +2583,113 @@ unsafe fn resume_loop(slots: usize) {
     }
 }
 
-/// audio_pause_all with the game's state. While the window is inactive (byte 0x252A406 == 0): once
-/// (byte 0x2526AFB != 1) pause category 1 (0x481E90(1)), call the master voice's SetVolume-like
-/// method with 0.0, and set the muted byte before that call; then byte 0x2526AD7 = 1. Otherwise
-/// the pause depth 0x2526B44 += 1 (one instruction) and the loop. EAX: the vtable call's result, the
-/// caller's EAX when already muted, the loop's end value 0xEEBA90 + 128 * 0x19C.
-unsafe fn pause_all_live(eax: u32, esi: u32, edi: u32) -> u32 {
+/// The master voice call both `pause_all` and `resume_all` make: the vtable call (this, volume, 0) with the
+/// registers as the original sets them.
+unsafe fn master_call_regs(x: &mut Regs, volume_bits: u32, muted: u8) {
     unsafe {
+        x.eax = rd(MASTER_VOICE);
+        x.ecx = rd(x.eax as usize);
+        x.edx = rd(x.ecx as usize + 0x28);
+        wb(MASTER_MUTED, muted);
+        let (f, w) = (x.edx as usize, [x.eax, volume_bits, 0]);
+        call_full3(f, x, w);
+    }
+}
+
+/// `pause_all` with every register as the original leaves it (the slot loop leaves CX / EDX of the last
+/// slot it handled).
+unsafe fn pause_all_regs(p: &Pushad, x: &mut Regs) {
+    unsafe {
+        *x = Regs::of(p);
         if rb(WINDOW_ACTIVE) == 0 {
-            let mut out = eax;
             if rb(MASTER_MUTED) != 1 {
-                call_regs(AUDIO_PAUSE_CATEGORY, 0, 0, 0, 0, 0, &[1]);
-                out = master_volume_call(0, || wb(MASTER_MUTED, 1), esi, edi);
+                call_full(AUDIO_PAUSE_CATEGORY, x, 1, false);
+                master_call_regs(x, 0, 1);
             }
             wb(WINDOW_PAUSED, 1);
-            return out;
+            return;
         }
         add1_32(PAUSE_DEPTH);
-        pause_loop(VOICE_SLOTS);
-        SLOTS_END_EAX
+        for k in 0..SLOT_COUNT {
+            let s = VOICE_SLOTS + k * SLOT_SIZE;
+            if !(vr32(s) != 0xFFFF_FFFF || vr16(s + 0x196) & 0x200 != 0) {
+                continue;
+            }
+            if vr32(s + 0xA4) == 0xFFFF_FFFF {
+                let cx = vr16(s + 0x198) & 0xBFFF;
+                x.ecx = (x.ecx & 0xFFFF_0000) | cx as u32;
+                let t = vr8(s + 0x196) & 0x40;
+                x.edx = cx as u32;
+                vw16(s + 0x198, cx);
+                if t != 0 || vr8(s + 0x194) & 1 != 0 {
+                    continue;
+                }
+                x.edx |= 0x2000;
+                vw16(s + 0x198, x.edx as u16);
+            } else {
+                let dx = vr16(s + 0x194);
+                x.edx = dx as u32;
+                if dx & 2 != 0 {
+                    or16(s + 0x198, 0x400);
+                    x.edx &= 0xFF7F;
+                    vw16(s + 0x194, x.edx as u16);
+                } else {
+                    let cx = vr16(s + 0x198) & 0xBFFF;
+                    x.ecx = (x.ecx & 0xFFFF_0000) | cx as u32;
+                    let t = vr8(s + 0x196) & 0x40;
+                    vw16(s + 0x198, cx);
+                    if t != 0 || dx & 1 != 0 {
+                        continue;
+                    }
+                    vw16(s + 0x198, cx | 0x2000);
+                }
+            }
+        }
+        x.eax = SLOTS_END_EAX;
+    }
+}
+
+/// `resume_all` with every register as the original leaves it.
+unsafe fn resume_all_regs(p: &Pushad, x: &mut Regs) {
+    unsafe {
+        *x = Regs::of(p);
+        // `push ebx; xor ebx, ebx`: EBX is 0 for the calls, the caller's again at the exits
+        x.ebx = 0;
+        if rb(WINDOW_PAUSED) != 0 {
+            if rb(MASTER_MUTED) != 0 {
+                call_full(AUDIO_PAUSE_CATEGORY, x, 0, false);
+                master_call_regs(x, ONE_BITS, 0);
+            }
+            wb(WINDOW_PAUSED, 0);
+            x.ebx = p.ebx;
+            return;
+        }
+        if sub1_32(PAUSE_DEPTH) {
+            wd(PAUSE_DEPTH, 0);
+        } else if rd(PAUSE_DEPTH) as i32 > 0 {
+            x.ebx = p.ebx;
+            return;
+        }
+        for k in 0..SLOT_COUNT {
+            let s = VOICE_SLOTS + k * SLOT_SIZE;
+            if vr8(s + 0x196) & 0x40 != 0 {
+                let si = (vr16(s + 0x198) & 0xDFFF) | 0x4000;
+                vw16(s + 0x198, si);
+            }
+        }
+        x.eax = SLOTS_END_EAX;
+        x.ecx = 0;
+        x.edx = 0xFFFF_FFFF;
+        x.ebx = p.ebx;
     }
 }
 
 extern "C" fn pause_all_entry(r: &mut Pushad, _: *const u32) {
     let p = *r;
     let Some((n, orig)) = shadowing(PAUSE_ALL) else {
-        r.eax = unsafe { pause_all_live(p.eax, p.esi, p.edi) };
+        let mut x = Regs::of(&p);
+        unsafe { pause_all_regs(&p, &mut x) };
+        (r.eax, r.ecx, r.edx, r.ebx, r.esi, r.edi, r.ebp) = (x.eax, x.ecx, x.edx, x.ebx, x.esi, x.edi, x.ebp);
         return;
     };
     unsafe {
@@ -2588,35 +2711,12 @@ extern "C" fn pause_all_entry(r: &mut Pushad, _: *const u32) {
 }
 regs_thunk!(pause_all_thunk, pause_all_entry);
 
-/// audio_resume_all with the game's state. When 0x2526AD7 is set: if muted, 0x481E90(0), the master
-/// voice call with 1.0 (the muted byte cleared before it), then 0x2526AD7 = 0. Otherwise the pause
-/// depth -= 1 (one instruction): a negative result is stored as 0 and the loop runs; a positive one
-/// returns; 0 runs the loop. EAX as in pause_all.
-unsafe fn resume_all_live(eax: u32, esi: u32, edi: u32) -> u32 {
-    unsafe {
-        if rb(WINDOW_PAUSED) != 0 {
-            let mut out = eax;
-            if rb(MASTER_MUTED) != 0 {
-                call_regs(AUDIO_PAUSE_CATEGORY, 0, 0, 0, 0, 0, &[0]);
-                out = master_volume_call(ONE_BITS, || wb(MASTER_MUTED, 0), esi, edi);
-            }
-            wb(WINDOW_PAUSED, 0);
-            return out;
-        }
-        if sub1_32(PAUSE_DEPTH) {
-            wd(PAUSE_DEPTH, 0);
-        } else if rd(PAUSE_DEPTH) as i32 > 0 {
-            return eax;
-        }
-        resume_loop(VOICE_SLOTS);
-        SLOTS_END_EAX
-    }
-}
-
 extern "C" fn resume_all_entry(r: &mut Pushad, _: *const u32) {
     let p = *r;
     let Some((n, orig)) = shadowing(RESUME_ALL) else {
-        r.eax = unsafe { resume_all_live(p.eax, p.esi, p.edi) };
+        let mut x = Regs::of(&p);
+        unsafe { resume_all_regs(&p, &mut x) };
+        (r.eax, r.ecx, r.edx, r.ebx, r.esi, r.edi, r.ebp) = (x.eax, x.ecx, x.edx, x.ebx, x.esi, x.edi, x.ebp);
         return;
     };
     unsafe {
@@ -2796,11 +2896,56 @@ unsafe fn play_prepared_on(slots: usize, eax: u32, h: usize) -> u32 {
 
 const PLAY_PREPARED_FIELDS: &[(usize, usize)] = &[(0x194, 2), (0x196, 2), (0x198, 2)];
 
+/// `play_prepared_on` on the live slots with every register as the original leaves it.
+unsafe fn play_prepared_regs(p: &Pushad, x: &mut Regs) {
+    unsafe {
+        *x = Regs::of(p);
+        let h = p.ecx as usize;
+        let al = rb(h);
+        x.eax = (p.eax & !0xFF) | al as u32;
+        if al == 0xFF {
+            return;
+        }
+        x.ecx = rd(h) >> 8;
+        if x.ecx == 0 {
+            return;
+        }
+        x.eax = (al as u32).wrapping_mul(SLOT_SIZE as u32);
+        let s = VOICE_SLOTS + x.eax as usize;
+        if x.ecx != vr32(s + 0xB4) {
+            return;
+        }
+        x.ecx = s as u32;
+        if vr32(s) == 0xFFFF_FFFF || vr16(s + 0x198) & 0x400 != 0 {
+            return;
+        }
+        call_full(SLOT_UPDATE_MUTE, x, 0, false);
+        let c = x.ecx as usize;
+        if (x.eax & 0xFF) != 0 {
+            x.eax = vr16(c + 0x196) as u32;
+            if x.eax & 0x200 == 0 {
+                x.eax |= 0x20;
+                vw16(c + 0x196, x.eax as u16);
+            }
+        }
+        let mut ax = vr16(c + 0x196);
+        ax >>= 9;
+        ax = !ax;
+        ax <<= 9;
+        ax ^= vr16(c + 0x198);
+        ax &= 0x200;
+        xor16(c + 0x198, ax);
+        x.eax = (x.eax & 0xFFFF_0000) | ax as u32;
+    }
+}
+
 extern "C" fn play_prepared_entry(r: &mut Pushad, _: *const u32) {
     let p = *r;
     let h = p.ecx as usize;
     let Some((n, orig)) = shadowing(PLAY_PREPARED) else {
-        r.eax = unsafe { play_prepared_on(VOICE_SLOTS, p.eax, h) };
+        let mut x = Regs::of(&p);
+        unsafe { play_prepared_regs(&p, &mut x) };
+        (r.eax, r.ecx, r.edx, r.ebx, r.esi, r.edi, r.ebp) = (x.eax, x.ecx, x.edx, x.ebx, x.esi, x.edi, x.ebp);
         return;
     };
     unsafe {
@@ -3224,6 +3369,11 @@ extern "C" fn instance_alloc_entry(r: &mut Pushad, _: *const u32) {
     let p = *r;
     let Some((n, orig)) = shadowing(INST_ALLOC) else {
         r.eax = unsafe { instance_alloc(p.esi) };
+        if r.eax != 0 {
+            // the success path ends with `mov ecx, 4` and `or edx, -1`
+            r.ecx = 4;
+            r.edx = 0xFFFF_FFFF;
+        }
         return;
     };
     unsafe {
@@ -3250,6 +3400,10 @@ extern "C" fn instance_alloc_entry(r: &mut Pushad, _: *const u32) {
             }
         }
         r.eax = snap_shadow(INST_ALLOC, n, orig, &p, &[], &addrs, || instance_alloc(p.esi));
+        if r.eax != 0 {
+            r.ecx = 4;
+            r.edx = 0xFFFF_FFFF;
+        }
     }
 }
 regs_thunk!(instance_alloc_thunk, instance_alloc_entry);
@@ -3919,61 +4073,97 @@ regs_thunk!(voice_line_thunk, voice_line_entry);
 /// the bonus (+8) too; with alt fire (info +0x10 bit 0x20 and an alt ammo type at info +0xD8) the
 /// same for the alt clip (+0x18) through 0xB68BF0. Returns EAX as the original leaves it, `None`
 /// when it leaves the caller's (no instance).
-unsafe fn reload_from_store(store: u32, inst: u32, human: u32) -> Option<u32> {
+unsafe fn reload_from_store(p: &Pushad, store: u32, inst: u32, human: u32, x: &mut Regs) {
     unsafe {
+        *x = Regs::of(p);
+        x.ebx = inst;
+        x.ebp = human;
+        let done = |x: &mut Regs| {
+            x.esi = p.esi;
+            x.edi = p.edi;
+            x.ebp = p.ebp;
+            x.ebx = p.ebx;
+        };
         if inst == 0 {
-            return None;
+            done(x);
+            return;
         }
         let i = inst as usize;
-        let info = rd(i + 8) as usize;
-        let hash = rd(rd(info + 0xD4) as usize + 4);
-        let e1 = call_regs(STORE_FIND_FN, 0, store, 0, 0, hash, &[]) as usize;
-        if e1 == 0 {
+        x.eax = rd(i + 8);
+        x.ecx = rd(x.eax as usize + 0xD4);
+        x.edi = rd(x.ecx as usize + 4);
+        x.ecx = store;
+        call_full(STORE_FIND_FN, x, 0, false);
+        x.edi = x.eax;
+        if x.edi == 0 {
             bump(RELOAD_ID, 0);
-            return Some(0);
+            done(x);
+            return;
         }
-        let clip = call_regs(CLIP_SIZE_FN, human, 0, 0, inst, 0, &[]);
-        let want = clip.wrapping_sub(rd(i + 0x10)) as i32;
-        let have = rd(e1 + 4) as i32;
-        let take = if want < have { want } else { have };
-        wd(e1 + 4, (have - take) as u32);
-        let bonus = rd(e1 + 8);
-        if bonus != 0 {
-            wd(e1 + 8, bonus.wrapping_sub(take as u32));
+        let e1 = x.edi as usize;
+        x.eax = x.ebp;
+        x.esi = inst;
+        call_full(CLIP_SIZE_FN, x, 0, false);
+        x.eax = x.eax.wrapping_sub(rd(i + 0x10));
+        x.ecx = rd(e1 + 4);
+        if (x.eax as i32) >= (x.ecx as i32) {
+            x.eax = x.ecx;
         }
-        wd(i + 0x10, rd(i + 0x10).wrapping_add(take as u32));
-        let info2 = rd(i + 8);
-        if rb(info2 as usize + 0x10) & 0x20 == 0 {
+        x.ecx = x.ecx.wrapping_sub(x.eax);
+        wd(e1 + 4, x.ecx);
+        x.ecx = rd(e1 + 8);
+        if x.ecx != 0 {
+            x.ecx = x.ecx.wrapping_sub(x.eax);
+            x.edx = x.ecx;
+            wd(e1 + 8, x.edx);
+        }
+        wd(i + 0x10, rd(i + 0x10).wrapping_add(x.eax));
+        x.eax = rd(i + 8);
+        if rb(x.eax as usize + 0x10) & 0x20 == 0 {
             bump(RELOAD_ID, 1);
-            return Some(info2);
+            done(x);
+            return;
         }
-        let alt = rd(info2 as usize + 0xD8) as usize;
-        if alt == 0 {
+        x.eax = rd(x.eax as usize + 0xD8);
+        if x.eax == 0 {
             bump(RELOAD_ID, 2);
-            return Some(0);
+            done(x);
+            return;
         }
-        let hash2 = rd(alt + 4);
-        let e2 = call_regs(STORE_FIND_FN, 0, store, 0, 0, hash2, &[]);
-        if e2 == 0 {
+        x.edi = rd(x.eax as usize + 4);
+        x.ecx = store;
+        call_full(STORE_FIND_FN, x, 0, false);
+        x.edi = x.eax;
+        if x.edi == 0 {
             bump(RELOAD_ID, 3);
-            return Some(0);
+            done(x);
+            return;
         }
-        let clip2 = call_regs(CLIP_SIZE_FN, human, 0, 0, inst, 0, &[]);
-        let need = clip2.wrapping_sub(rd(i + 0x18));
-        let took = call_regs(STORE_TAKE_FN, need, 0, 0, e2, 0, &[]);
-        wd(i + 0x18, rd(i + 0x18).wrapping_add(took));
+        let e2 = x.edi as usize;
+        x.eax = x.ebp;
+        call_full(CLIP_SIZE_FN, x, 0, false);
+        x.eax = x.eax.wrapping_sub(rd(i + 0x18));
+        x.esi = e2 as u32;
+        call_full(STORE_TAKE_FN, x, 0, false);
+        wd(i + 0x18, rd(i + 0x18).wrapping_add(x.eax));
         bump(RELOAD_ID, 4);
-        Some(took)
+        done(x);
     }
 }
 
 extern "C" fn reload_entry(r: &mut Pushad, args: *const u32) {
     let p = *r;
     let (store, inst, human) = unsafe { (*args, *args.add(1), *args.add(2)) };
+    let mut x = Regs::of(&p);
     let Some((n, orig)) = shadowing(RELOAD_ID) else {
-        if let Some(e) = unsafe { reload_from_store(store, inst, human) } {
-            r.eax = e;
-        }
+        unsafe { reload_from_store(&p, store, inst, human, &mut x) };
+        r.eax = x.eax;
+        r.ecx = x.ecx;
+        r.edx = x.edx;
+        r.esi = x.esi;
+        r.edi = x.edi;
+        r.ebx = x.ebx;
+        r.ebp = x.ebp;
         return;
     };
     unsafe {
@@ -3996,8 +4186,15 @@ extern "C" fn reload_entry(r: &mut Pushad, args: *const u32) {
             }
         }
         r.eax = snap_shadow(RELOAD_ID, n, orig, &p, &[store, inst, human], &addrs, || {
-            reload_from_store(store, inst, human).unwrap_or(p.eax)
+            reload_from_store(&p, store, inst, human, &mut x);
+            x.eax
         });
+        r.ecx = x.ecx;
+        r.edx = x.edx;
+        r.esi = x.esi;
+        r.edi = x.edi;
+        r.ebx = x.ebx;
+        r.ebp = x.ebp;
     }
 }
 regs_thunk!(reload_thunk, reload_entry, "ret 12");
@@ -4116,7 +4313,7 @@ regs_thunk!(class_is_melee_thunk, class_is_melee_entry);
 
 // --- 0xB6B4A0 vehicle_weapon_mount_find (EAX = vehicle, EDI = key -> EAX entry or 0) ------------------
 
-unsafe fn mount_find(veh: u32, key: u32) -> u32 {
+unsafe fn mount_find(veh: u32, key: u32, x: &mut (u32, u32)) -> u32 {
     unsafe {
         if veh == 0 {
             return 0;
@@ -4127,6 +4324,7 @@ unsafe fn mount_find(veh: u32, key: u32) -> u32 {
         }
         let state = rd(a) as usize;
         let count = rd(state + 0xC8);
+        x.0 = count;
         let mut i = 0u32;
         if count != 0 {
             let mut p = rd(state + 0xCC) as usize;
@@ -4140,6 +4338,7 @@ unsafe fn mount_find(veh: u32, key: u32) -> u32 {
                     break;
                 }
             }
+            x.1 = p as u32;
         }
         if i == count {
             return 0;
@@ -4150,7 +4349,10 @@ unsafe fn mount_find(veh: u32, key: u32) -> u32 {
 
 extern "C" fn mount_find_entry(r: &mut Pushad, _: *const u32) {
     let p = *r;
-    r.eax = checked_eax(MOUNT_FIND_ID, &p, 0, unsafe { mount_find(p.eax, p.edi) });
+    let mut x = (p.ecx, p.edx);
+    r.eax = checked_eax(MOUNT_FIND_ID, &p, 0, unsafe { mount_find(p.eax, p.edi, &mut x) });
+    r.ecx = x.0;
+    r.edx = x.1;
 }
 regs_thunk!(mount_find_thunk, mount_find_entry);
 

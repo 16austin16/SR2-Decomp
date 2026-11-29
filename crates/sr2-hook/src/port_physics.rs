@@ -393,6 +393,13 @@ unsafe fn player_human(h: u32) -> u32 {
 extern "C" fn player_human_entry(r: &mut Pushad, _: *const u32) {
     let p = *r;
     r.eax = unsafe { shadowed(PLAYER_HUMAN, &p, std::ptr::null(), 0, &[], u32::MAX, || player_human(p.ecx)) };
+    // `sub cl, 1; neg cl; sbb ecx, ecx; not ecx` leaves ECX = all ones for a +0x3CC byte of 1, else 0
+    unsafe {
+        let o = resolve(p.ecx);
+        if o != 0 && rd(o as usize + 0x4C) == 1 {
+            r.ecx = if rb(o as usize + 0x3CC) == 1 { 0xFFFF_FFFF } else { 0 };
+        }
+    }
 }
 regs_thunk!(player_human_thunk, player_human_entry);
 
@@ -432,33 +439,53 @@ const HUMAN_FROM_HANDLE: usize = 0x0096_0D60; // EAX = handle -> EAX human (the 
 /// The vehicle of the handle (type 5); seat count +0x6CE8 for a full vehicle (+0x84D8 == 1; 0
 /// seats gives 0), else 8; a seat at or past it (signed) gives 0; else the human of the handle at
 /// +0x8ABC + seat * 0x24.
-unsafe fn seat_by_handle(p: &Pushad) -> u32 {
+unsafe fn seat_by_handle(p: &Pushad, a: *const u32, x: &mut Regs) {
     unsafe {
+        *x = Regs::of(p);
         let o = resolve(p.ecx);
         if o == 0 || rd(o as usize + 0x4C) != 5 {
-            return 0;
+            x.eax = 0;
+            return;
         }
         let n = if rb(o as usize + 0x84D8) == 1 {
             let n = rd(o as usize + 0x6CE8);
+            x.ecx = n;
             if n == 0 {
-                return 0;
+                x.eax = 0;
+                return;
             }
             n
         } else {
+            x.ecx = 8;
             8
         };
         if p.edx as i32 >= n as i32 {
-            return 0;
+            x.eax = 0;
+            return;
         }
-        let ecx = p.edx.wrapping_mul(9);
-        let h = rd((o as usize).wrapping_add((ecx as usize).wrapping_mul(4)).wrapping_add(0x8ABC));
-        call_regs(HUMAN_FROM_HANDLE, h, ecx, p.edx, p.esi, p.edi, &[])
+        x.ecx = p.edx.wrapping_mul(9);
+        x.eax = rd((o as usize).wrapping_add((x.ecx as usize).wrapping_mul(4)).wrapping_add(0x8ABC));
+        // the tail `jmp`: the callee sees this function's own stack words
+        let args = [*a, *a.add(1), *a.add(2), *a.add(3)];
+        call_full(HUMAN_FROM_HANDLE, x, &args, false);
     }
 }
 
-extern "C" fn seat_by_handle_entry(r: &mut Pushad, _: *const u32) {
+extern "C" fn seat_by_handle_entry(r: &mut Pushad, a: *const u32) {
     let p = *r;
-    r.eax = unsafe { shadowed(SEAT_BY_HANDLE, &p, std::ptr::null(), 0, &[], u32::MAX, || seat_by_handle(&p)) };
+    let mut x = Regs::of(&p);
+    r.eax = unsafe {
+        shadowed(SEAT_BY_HANDLE, &p, std::ptr::null(), 0, &[], u32::MAX, || {
+            seat_by_handle(&p, a, &mut x);
+            x.eax
+        })
+    };
+    r.ecx = x.ecx;
+    r.edx = x.edx;
+    r.ebx = x.ebx;
+    r.esi = x.esi;
+    r.edi = x.edi;
+    r.ebp = x.ebp;
 }
 regs_thunk!(seat_by_handle_thunk, seat_by_handle_entry);
 
@@ -466,9 +493,10 @@ regs_thunk!(seat_by_handle_thunk, seat_by_handle_entry);
 
 /// Property `key` of the entity (16-byte entries at +0x74, signed count +0x78): the two dwords at
 /// entry +8 / +0xC into `out`, or 0, 0.
-unsafe fn get_property(obj: u32, out: u32, key: u32) {
+unsafe fn get_property(obj: u32, out: u32, key: u32, x: &mut (u32, u32)) {
     unsafe {
         let n = rd(obj as usize + 0x78) as i32;
+        *x = (0, n as u32);
         let mut i = 0i32;
         if n > 0 {
             let arr = rd(obj as usize + 0x74) as usize;
@@ -476,12 +504,14 @@ unsafe fn get_property(obj: u32, out: u32, key: u32) {
                 let e = arr.wrapping_add(i as usize * 16);
                 if rd(e) == key {
                     let (lo, hi) = (rd(e + 8), rd(e + 12));
+                    *x = (hi, lo);
                     wd(out as usize, lo);
                     wd(out as usize + 4, hi);
                     return;
                 }
                 i += 1;
             }
+            *x = (n as u32, n as u32);
         }
         wd(out as usize, 0);
         wd(out as usize + 4, 0);
@@ -491,12 +521,15 @@ unsafe fn get_property(obj: u32, out: u32, key: u32) {
 extern "C" fn get_property_entry(r: &mut Pushad, args: *const u32) {
     let p = *r;
     let key = unsafe { *args };
+    let mut x = (p.ecx, p.edx);
     unsafe {
         shadowed(GET_PROPERTY, &p, args, 1, &[(p.eax as usize, 8)], 0, || {
-            get_property(p.ecx, p.eax, key);
+            get_property(p.ecx, p.eax, key, &mut x);
             p.eax
         });
     }
+    r.ecx = x.0;
+    r.edx = x.1;
 }
 regs_thunk!(get_property_thunk, get_property_entry, "ret 4");
 
@@ -578,34 +611,44 @@ const FILTER_UPDATE: usize = 0x00D5_CC40; // (world, entity, 1), pops 12, EAX = 
 /// Free the slot of the handle's low 16 bits: cancel the pending filter update, set the dirty
 /// byte, drop one reference (the u16 at +6, when the u16 at +4 is non-zero) and delete the body at
 /// zero through its first virtual method, clear the slot and push the index back on the stack.
-unsafe fn rigid_free(handle: u32, p: &Pushad) {
+unsafe fn rigid_free(handle: u32, p: &Pushad, x: &mut Regs) {
     unsafe {
+        *x = Regs::of(p);
         let i = (handle & 0xFFFF) as usize;
-        let e = rd(RIGID_SLOTS + i * 4);
-        call_regs(FILTER_CANCEL_ADDR, p.eax, p.ecx, e, i as u32, p.edi, &[]);
-        let has_refs = *((e as usize + 4) as *const u16) != 0;
+        x.esi = i as u32;
+        x.edx = rd(RIGID_SLOTS + i * 4);
+        call_full(FILTER_CANCEL_ADDR, x, &[], false);
+        let e = x.edx as usize;
+        let has_refs = *((e + 4) as *const u16) != 0;
         wb(DIRTY_BYTE, 1);
         if has_refs {
-            let c = (*((e as usize + 6) as *const u16)).wrapping_add(0xFFFF);
-            *((e as usize + 6) as *mut u16) = c;
+            let c = (*((e + 6) as *const u16)).wrapping_add(0xFFFF);
+            *((e + 6) as *mut u16) = c;
+            x.eax = c as u32;
             if c == 0 {
                 br(0);
-                let vt = rd(e as usize);
-                let f = rd(vt as usize);
-                call_regs(f as usize, vt, e, f, i as u32, p.edi, &[1]);
+                x.eax = rd(e);
+                x.ecx = e as u32;
+                x.edx = rd(x.eax as usize);
+                let f = x.edx as usize;
+                call_full(f, x, &[1], false);
             }
         }
         let n = rd(RIGID_USED).wrapping_sub(1);
+        x.eax = n;
         wd(RIGID_SLOTS + i * 4, 0);
         wd(RIGID_STACK + n as usize * 4, i as u32);
         wd(RIGID_USED, n);
+        x.esi = p.esi;
     }
 }
 
 extern "C" fn rigid_free_entry(r: &mut Pushad, args: *const u32) {
     let p = *r;
     count(RIGID_FREE);
-    unsafe { rigid_free(*args, &p) };
+    let mut x = Regs::of(&p);
+    unsafe { rigid_free(*args, &p, &mut x) };
+    (r.eax, r.ecx, r.edx, r.ebx, r.esi, r.edi, r.ebp) = (x.eax, x.ecx, x.edx, x.ebx, x.esi, x.edi, x.ebp);
 }
 regs_thunk!(rigid_free_thunk, rigid_free_entry);
 
@@ -614,16 +657,18 @@ regs_thunk!(rigid_free_thunk, rigid_free_entry);
 const FILTER_LIST: usize = g(0x0169_9550);
 const FILTER_COUNT: usize = g(0x0252_7DA8);
 
-unsafe fn filter_defer(e: u32) {
+/// Returns (EAX, ECX) at exit: the index of the match and the count, or the old count and the new one.
+unsafe fn filter_defer(e: u32) -> (u32, u32) {
     unsafe {
         let n = rd(FILTER_COUNT);
         for i in 0..n as usize {
             if rd(FILTER_LIST + i * 4) == e {
-                return;
+                return (i as u32, n);
             }
         }
         wd(FILTER_LIST + n as usize * 4, e);
         wd(FILTER_COUNT, n.wrapping_add(1));
+        (n, n.wrapping_add(1))
     }
 }
 
@@ -645,12 +690,15 @@ extern "C" fn filter_defer_entry(r: &mut Pushad, _: *const u32) {
     let p = *r;
     let n = unsafe { rd(FILTER_COUNT) } as usize;
     let last = FILTER_LIST + n.min(0x4000) * 4;
+    let mut x = (p.eax, p.ecx);
     unsafe {
         shadowed(FILTER_DEFER, &p, std::ptr::null(), 0, &[(FILTER_COUNT, 4), (last, 4)], 0, || {
-            filter_defer(p.edx);
+            x = filter_defer(p.edx);
             p.eax
         });
     }
+    r.eax = x.0;
+    r.ecx = x.1;
 }
 regs_thunk!(filter_defer_thunk, filter_defer_entry);
 
@@ -873,42 +921,60 @@ regs_thunk!(layers_collide_thunk, layers_collide_entry, "ret 8");
 
 const PAIR_TABLE: usize = g(0x0174_3D80); // 20-byte entries
 
-/// The type (+0x4C) of the live object of the handle, 0 for none.
-unsafe fn object_type(h: u32) -> i32 {
-    unsafe {
-        let o = resolve(h);
-        if o != 0 { rd(o as usize + 0x4C) as i32 } else { 0 }
-    }
-}
-
 extern "C" fn pair_dispatch_entry(r: &mut Pushad, _: *const u32) {
     let p = *r;
     count(PAIR_DISPATCH);
+    let mut x = Regs::of(&p);
     unsafe {
         let ev = p.edi as usize;
-        let ta = object_type(rd(ev));
-        let tb = object_type(rd(ev + 8));
-        let (lo, hi) = if ta <= tb { (ta, tb) } else { (tb, ta) };
-        let idx = hi.wrapping_add(1).wrapping_mul(hi) >> 1;
-        let idx = idx.wrapping_add(lo) as u32;
-        let entry = PAIR_TABLE.wrapping_add(idx.wrapping_mul(20) as usize);
-        if rd(ev + 0xC) == 0 {
-            let f = rd(entry + 4);
-            if f != 0 {
+        // the object types of the event's two handles, in the original's registers
+        x.eax = rd(ev);
+        let ta = if x.eax == 0 {
+            0
+        } else {
+            x.ecx = (x.eax & 0xFFF) << 4;
+            x.ecx = rd(HANDLES.wrapping_add(x.ecx as usize));
+            if x.ecx == 0 || rd(x.ecx as usize + 0x44) != x.eax { 0 } else { rd(x.ecx as usize + 0x4C) }
+        };
+        x.esi = ta;
+        x.ecx = rd(ev + 8);
+        if x.ecx != 0 {
+            x.edx = (x.ecx & 0xFFF) << 4;
+            x.eax = rd(HANDLES.wrapping_add(x.edx as usize));
+            x.ecx = if x.eax == 0 || rd(x.eax as usize + 0x44) != x.ecx { 0 } else { rd(x.eax as usize + 0x4C) };
+        }
+        x.edx = x.esi;
+        if (x.esi as i32) > (x.ecx as i32) {
+            x.edx = x.ecx;
+            x.ecx = x.esi;
+        }
+        x.eax = x.ecx.wrapping_add(1).wrapping_mul(x.ecx);
+        x.eax = ((x.eax as i32) >> 1) as u32;
+        x.eax = x.eax.wrapping_add(x.edx);
+        let flag = rd(ev + 0xC);
+        x.esi = (PAIR_TABLE as u32).wrapping_add(x.eax.wrapping_mul(5).wrapping_mul(4));
+        let entry = x.esi as usize;
+        if flag == 0 {
+            x.eax = rd(entry + 4);
+            if x.eax != 0 {
                 br(8);
-                let ctx = rd(entry + 0xC);
-                call_regs(f as usize, f, ctx, lo as u32, entry as u32, p.edi, &[p.edi, ctx]);
+                x.ecx = rd(entry + 0xC);
+                let (f, w) = (x.eax as usize, [p.edi, x.ecx]);
+                call_full(f, &mut x, &w, false);
             }
         }
         if rd(ev + 0xC) == 1 {
-            let f = rd(entry + 8);
-            if f != 0 {
+            x.eax = rd(entry + 8);
+            if x.eax != 0 {
                 br(9);
-                let ctx = rd(entry + 0x10);
-                call_regs(f as usize, f, ctx, ctx, entry as u32, p.edi, &[p.edi, ctx]);
+                x.edx = rd(entry + 0x10);
+                let (f, w) = (x.eax as usize, [p.edi, x.edx]);
+                call_full(f, &mut x, &w, false);
             }
         }
+        x.esi = p.esi;
     }
+    (r.eax, r.ecx, r.edx, r.ebx, r.esi, r.edi, r.ebp) = (x.eax, x.ecx, x.edx, x.ebx, x.esi, x.edi, x.ebp);
 }
 regs_thunk!(pair_dispatch_thunk, pair_dispatch_entry);
 
@@ -978,66 +1044,74 @@ extern "C" fn cslot_alloc_entry(r: &mut Pushad, _: *const u32) {
 regs_thunk!(cslot_alloc_thunk, cslot_alloc_entry);
 
 /// Drop the slot's reference, mark it free, unlink it from the used ring and put it on the free ring.
-unsafe fn cslot_release(s: usize, p: &Pushad) {
+unsafe fn cslot_release(s: usize, p: &Pushad, x: &mut Regs) {
     unsafe {
-        let rf = rd(s + 8) as usize;
+        *x = Regs::of(p);
+        x.ecx = rd(s + 8);
+        x.edi = 0;
+        let rf = x.ecx as usize;
         if rf != 0 && *((rf + 4) as *const u16) != 0 {
             let c = (*((rf + 6) as *const u16)).wrapping_add(0xFFFF);
             *((rf + 6) as *mut u16) = c;
+            x.eax = c as u32;
             if c == 0 {
                 br(10);
-                let vt = rd(rf);
-                let f = rd(vt as usize);
-                call_regs(f as usize, vt, rf as u32, f, s as u32, 0, &[1]);
+                x.eax = rd(rf);
+                x.edx = rd(x.eax as usize);
+                let f = x.edx as usize;
+                call_full(f, x, &[1], false);
             }
         }
-        let used_head = rd(C_USED_HEAD) as usize;
+        let live_head_is_s = rd(C_USED_HEAD) as usize == s;
         wd(s + 8, 0);
         wd(s, 0xFFFF_FFFF);
         wd(s + 4, 0);
         let mut unlink = true;
-        if used_head == s {
-            let next = rd(s + 0xC);
-            if next as usize == s {
+        if live_head_is_s {
+            x.eax = rd(s + 0xC);
+            if x.eax as usize == s {
                 wd(C_USED_HEAD, 0);
                 unlink = false;
             } else {
-                wd(C_USED_HEAD, next);
+                wd(C_USED_HEAD, x.eax);
             }
         }
         if unlink {
-            let prev = rd(s + 0x10) as usize;
-            let next = rd(s + 0xC);
-            wd(prev + 0xC, next);
-            let n2 = rd(s + 0xC) as usize;
-            let p2 = rd(s + 0x10);
-            wd(n2 + 0x10, p2);
+            x.eax = rd(s + 0x10);
+            x.ecx = rd(s + 0xC);
+            wd(x.eax as usize + 0xC, x.ecx);
+            x.edx = rd(s + 0xC);
+            x.eax = rd(s + 0x10);
+            wd(x.edx as usize + 0x10, x.eax);
         }
-        let free = rd(C_FREE_HEAD) as usize;
+        x.eax = rd(C_FREE_HEAD);
         wd(s + 0x10, 0);
         wd(s + 0xC, 0);
-        if free == 0 {
+        if x.eax == 0 {
             wd(C_USED_COUNT, rd(C_USED_COUNT).wrapping_sub(1));
             wd(s + 0xC, s as u32);
             wd(s + 0x10, s as u32);
             wd(C_FREE_HEAD, s as u32);
         } else {
-            let tail = rd(free + 0x10);
+            let free = x.eax as usize;
+            x.ecx = rd(free + 0x10);
             wd(C_USED_COUNT, rd(C_USED_COUNT).wrapping_sub(1));
-            wd(s + 0x10, tail);
+            wd(s + 0x10, x.ecx);
             wd(s + 0xC, free as u32);
-            let t2 = rd(free + 0x10) as usize;
-            wd(t2 + 0xC, s as u32);
+            x.edx = rd(free + 0x10);
+            wd(x.edx as usize + 0xC, s as u32);
             wd(free + 0x10, s as u32);
         }
-        let _ = p;
+        x.edi = p.edi;
     }
 }
 
 extern "C" fn cslot_release_entry(r: &mut Pushad, _: *const u32) {
     let p = *r;
     count(CSLOT_RELEASE);
-    unsafe { cslot_release(p.esi as usize, &p) };
+    let mut x = Regs::of(&p);
+    unsafe { cslot_release(p.esi as usize, &p, &mut x) };
+    (r.eax, r.ecx, r.edx, r.ebx, r.esi, r.edi, r.ebp) = (x.eax, x.ecx, x.edx, x.ebx, x.esi, x.edi, x.ebp);
 }
 regs_thunk!(cslot_release_thunk, cslot_release_entry);
 

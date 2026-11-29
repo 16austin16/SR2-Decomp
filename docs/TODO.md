@@ -60,6 +60,29 @@ The work agreed for later, in rough priority order. Done items move to the commi
        missing (activity_info::load_from_table and 14 more).) **Redo these ports** against the current judge: they
        are back to `named` in functions.csv; by subsystem class 184, script 158, render 71, data 34, vint 28, math 24,
        camera 20, nav 19, ...
+     - (2026-11-29, pending play test) Fix agents brought 453 of the 725 back (re-judged: 442 PASS + 11 INC); 268 still
+       FAIL and 4 give no verdict, still EXCLUDED: mostly large functions (weather blenders, camera, frame, human
+       state machines, nav / spline / road, vehicle AI, net_object_*) and x87 status-word code. port_small_vint's
+       wrapper is fixed (it searched the stack for a marker word and found a stale copy) and the module is back on.
+       f2's lifter regenerated 77 small ports (`lifted` module in port_bindings5.rs): add them to the hand-rewrite
+       list. It also re-enabled 0x4C8B80, 0x6BDC80, 0x6D16C0, which were off after play tests (red clothes-store
+       lights, cutscene characters missing): check those in the play test.
+     - (2026-11-29) Judge blind spot 2: four lifted ports (0x4AC000 vhashtable find, 0x9FE6B0 find_4, 0xAD32A0 find_8,
+       0x6942D0 gamesave_s04) that wrote results into their own stack argument slots passed the judge and crashed
+       chunk loading in game. Reverted and excluded. The judge should compare the words above the return address
+       against what a real caller keeps there (the caller's own locals), not only the function's argument count.
+     - The judge now fills the test stack with stale words (f13d95a): 83 more installed ports failed and are excluded,
+       17 judge-excluded ones passed and are back.
+     - Judge: likely false positives from the pop-count guess at indirect calls (merged `add esp` cleanup, or a
+       function pointer equal to a direct callee's stub): 0x57B630, 0x57D430, 0x582AB0, 0x5C6E30, 0x62C790,
+       0x62C970, 0x7BCC60, 0xA33800, 0xA3DB40, 0xA43C90; calibration never tries 8 at those sites. Also
+       0xA024C0 (wall-clock hang race on absurd counts), 0x9F3C00, judge-process deaths on 0xB693E0, 0xA77940,
+       0xA93FF0, 0xA45790.
+     - Judge blind spot shown by port_small_vint: poison the stack above the arguments (tool constants, return
+       addresses, leftovers from the previous case), nest calls, and give some stubs `ret N` / stack-touching
+       variants; compare ESP and stack words after indirect calls.
+     - Offline `cargo test` no longer builds (port_vint2.rs object_rehash arity; some difftest stubs no longer
+       redirect after this round's rewrites).
      - port_small_vint (156 vint property getters / setters through one wrapper, wrap_entry) is switched off
        (SMALL_VINT_ON in hooks.rs): dying in a mission crashed in it (eip garbage after the wrapper's call to
        obj->vtable[slot], reached from vint_object_base::clone through vint_prop_get_bitmap_circle_end_angle

@@ -14,9 +14,12 @@
 //! stack (a, b) (the method pops them with `ret 8`), and its EAX is returned. The caller pops the
 //! three arguments. The callee gets the caller's EBX / ESI / EDI / EBP unchanged.
 //!
-//! The thunk is `pushad` + XMM0-7 saved: every register and XMM register is back as the caller
-//! left it except EAX, a superset of what the original leaves (it leaves the method's ECX / EDX;
-//! no caller can depend on those, the method being unknown to the compiler).
+//! The thunk is the original's own instruction sequence (a naked function), so the method runs
+//! with the caller's exact stack and registers; the only addition is a call counter that does not
+//! touch a register. An earlier version called a Rust wrapper that copied the argument words into
+//! a fresh frame and found its return frame again by scanning for a marker word; a stale marker
+//! value left in the caller's stack words (copied along as the "words above the arguments") made
+//! the scan stop in the wrong place and return into garbage (EBP = the marker, EIP = junk).
 //!
 //! Check: these call game methods with side effects (the setters write), so no shadow copy of
 //! the original runs. The summary counts the two branches (NULL object / method call). The
@@ -27,154 +30,32 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use crate::portlib::*;
 use crate::log;
 
-/// The `pushad` block, lowest address first.
-#[repr(C)]
-#[derive(Clone, Copy)]
-#[allow(dead_code)]
-struct Pushad {
-    edi: u32,
-    esi: u32,
-    ebp: u32,
-    esp: u32,
-    ebx: u32,
-    edx: u32,
-    ecx: u32,
-    eax: u32,
-}
-
 static NULL_OBJ: AtomicU32 = AtomicU32::new(0);
 static METHOD_CALLS: AtomicU32 = AtomicU32::new(0);
-
-/// The seven general registers as the original's straight-line asm holds them. `call` runs the
-/// method with exactly these registers and leaves in the struct what the method left. The method
-/// may pop any number of its own arguments (or be garbage that returns anyway): the frame is
-/// found again by a marker word above the arguments. The callee sees `args` (at most 12 words)
-/// and zeros above them; the caller passes the original's own stack words after (a, b), so a
-/// method that reads past its arguments sees what it would see in the original.
-#[derive(Clone, Copy)]
-struct St {
-    eax: u32,
-    ecx: u32,
-    edx: u32,
-    ebx: u32,
-    esi: u32,
-    edi: u32,
-    ebp: u32,
-}
-
-#[inline(never)]
-unsafe fn call_regs_st(f: u32, st: &mut St, args: &[u32]) {
-    let mut a8 = [0u32; 12];
-    a8[..args.len()].copy_from_slice(args);
-    let block: [u32; 3] = [f, a8.as_ptr() as u32, st as *mut St as u32];
-    unsafe {
-        std::arch::asm!(
-            "push ebx", "push esi", "push edi", "push ebp",
-            "push dword ptr [eax + 8]",
-            "mov ebx, eax",
-            "push dword ptr [ebx]",
-            "push 0x5352324D",
-            "mov esi, [ebx + 4]",
-            "mov ecx, 12",
-            "2:",
-            "push dword ptr [esi + ecx*4 - 4]",
-            "dec ecx",
-            "jnz 2b",
-            "mov ebx, [ebx + 8]",
-            "mov eax, [ebx]", "mov ecx, [ebx + 4]", "mov edx, [ebx + 8]",
-            "mov esi, [ebx + 16]", "mov edi, [ebx + 20]", "mov ebp, [ebx + 24]", "mov ebx, [ebx + 12]",
-            "call dword ptr [esp + 52]",
-            // keep the method's registers, then find the marker the method's `ret N` left above
-            "push eax", "push ecx", "push edx", "push ebx", "push esi", "push edi", "push ebp",
-            "lea eax, [esp + 28]",
-            "mov ecx, 16",
-            "3:",
-            "cmp dword ptr [eax], 0x5352324D",
-            "je 4f",
-            "add eax, 4",
-            "dec ecx",
-            "jnz 3b",
-            "xor eax, eax", "mov eax, [eax]",
-            "4:",
-            "mov edi, [eax + 8]",
-            "mov ecx, [esp + 24]", "mov [edi], ecx",
-            "mov ecx, [esp + 20]", "mov [edi + 4], ecx",
-            "mov ecx, [esp + 16]", "mov [edi + 8], ecx",
-            "mov ecx, [esp + 12]", "mov [edi + 12], ecx",
-            "mov ecx, [esp + 8]", "mov [edi + 16], ecx",
-            "mov ecx, [esp + 4]", "mov [edi + 20], ecx",
-            "mov ecx, [esp]", "mov [edi + 24], ecx",
-            "lea esp, [eax + 12]",
-            "pop ebp", "pop edi", "pop esi", "pop ebx",
-            inout("eax") block.as_ptr() => _, lateout("ecx") _, lateout("edx") _,
-            clobber_abi("C"),
-        );
-    }
-}
-
-extern "C" fn wrap_entry(p: &mut Pushad, args: *const u32, slot: u32) {
-    unsafe {
-        let obj = *args;
-        if obj == 0 {
-            NULL_OBJ.fetch_add(1, Ordering::Relaxed);
-            // the original leaves ECX = 0 (it loaded the object into ECX to test it) and clears AL
-            p.eax &= !0xFF;
-            p.ecx = 0;
-            return;
-        }
-        METHOD_CALLS.fetch_add(1, Ordering::Relaxed);
-        let a = *args.add(1);
-        let b = *args.add(2);
-        let f = rd(rd(obj as usize) as usize + slot as usize);
-        // eax = the method, ecx = obj, edx = a, stack (a, b); EBX / ESI / EDI / EBP as the caller's
-        let mut s = St { eax: f, ecx: obj, edx: a, ebx: p.ebx, esi: p.esi, edi: p.edi, ebp: p.ebp };
-        // the words above (a, b): the original's own return address, object, a, b and what follows
-        let w = |i: isize| *args.offset(i);
-        call_regs_st(f, &mut s, &[a, b, w(-1), w(0), w(1), w(2), w(3), w(4), w(5), w(6), w(7), w(8)]);
-        p.eax = s.eax;
-        p.ecx = s.ecx;
-        p.edx = s.edx;
-        p.ebx = s.ebx;
-        p.esi = s.esi;
-        p.edi = s.edi;
-        p.ebp = s.ebp;
-    }
-}
 
 macro_rules! wrap_thunk {
     ($name:ident, $slot:expr) => {
         #[unsafe(naked)]
         extern "C" fn $name() {
             std::arch::naked_asm!(
-                "pushad",
-                "sub esp, 128",
-                "movups xmmword ptr [esp], xmm0",
-                "movups xmmword ptr [esp + 16], xmm1",
-                "movups xmmword ptr [esp + 32], xmm2",
-                "movups xmmword ptr [esp + 48], xmm3",
-                "movups xmmword ptr [esp + 64], xmm4",
-                "movups xmmword ptr [esp + 80], xmm5",
-                "movups xmmword ptr [esp + 96], xmm6",
-                "movups xmmword ptr [esp + 112], xmm7",
-                "lea eax, [esp + 128]",
-                "lea ecx, [esp + 164]",
-                "push {slot}",
-                "push ecx",
-                "push eax",
-                "call {f}",
-                "add esp, 12",
-                "movups xmm0, xmmword ptr [esp]",
-                "movups xmm1, xmmword ptr [esp + 16]",
-                "movups xmm2, xmmword ptr [esp + 32]",
-                "movups xmm3, xmmword ptr [esp + 48]",
-                "movups xmm4, xmmword ptr [esp + 64]",
-                "movups xmm5, xmmword ptr [esp + 80]",
-                "movups xmm6, xmmword ptr [esp + 96]",
-                "movups xmm7, xmmword ptr [esp + 112]",
-                "add esp, 128",
-                "popad",
+                "mov ecx, [esp + 4]",
+                "test ecx, ecx",
+                "jne 2f",
+                "add dword ptr [{nul}], 1",
+                "xor al, al",
                 "ret",
-                f = sym wrap_entry,
+                "2:",
+                "add dword ptr [{cnt}], 1",
+                "mov edx, [esp + 12]",
+                "mov eax, [ecx]",
+                "mov eax, [eax + {slot}]",
+                "push edx",
+                "mov edx, [esp + 12]",
+                "push edx",
+                "call eax",
+                "ret",
+                nul = sym NULL_OBJ,
+                cnt = sym METHOD_CALLS,
                 slot = const $slot,
             )
         }

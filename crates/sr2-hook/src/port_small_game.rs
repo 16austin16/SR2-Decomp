@@ -239,6 +239,8 @@ cx_fn!(cx, 48);
 cx_fn!(cx_p1, 44);
 cx_fn!(cx_p2, 40);
 cx_fn!(cx_p3, 36);
+cx_fn!(cx_p4, 32);
+cx_fn!(cx_p5, 28);
 
 /// `hot_thunk` with the original's frame reserved below its return address (`$fr` bytes): locals the original
 /// passes by address live at the same addresses here.
@@ -498,6 +500,60 @@ unsafe fn div_walk(mut eax: u32, mut f: impl FnMut(u32, u32, u32) -> u32) -> u32
         esi = esi.wrapping_add(4);
     }
     eax
+}
+
+/// The diversion walk as the original runs it: every register stays live across the callee calls.
+/// `voff` = the vtable slot, `eb` = `Some((ebp, ebx))` when the original loads them from its stack words,
+/// `edx_arg` = the value loaded into EDX before the call (else EDX holds the function pointer), `pre` =
+/// the pushed words above EDI's (top first).
+unsafe fn div_run(r: &mut Pushad, a: *const u32, voff: usize, eb: Option<(u32, u32)>, edx_arg: Option<u32>, pre: &[u32]) {
+    unsafe {
+        let (esi0, ebp0, ebx0) = (r.esi, r.ebp, r.ebx);
+        if let Some((bp, bx)) = eb {
+            r.ebx = bx;
+            r.ebp = bp;
+        }
+        r.esi = DIV_TAB as u32;
+        loop {
+            r.ecx = rd(r.esi as usize);
+            if rb(r.ecx as usize + 0x14) != 0 {
+                r.eax = rd(r.ecx as usize);
+                let f = rd(r.eax as usize + voff);
+                if edx_arg.is_some() {
+                    r.eax = f;
+                }
+                r.edx = edx_arg.unwrap_or(f);
+                let mut own = [0u32; 8];
+                let mut n = 0;
+                for &v in pre {
+                    own[n] = v;
+                    n += 1;
+                }
+                own[n] = r.edi;
+                n += 1;
+                own[n] = esi0;
+                n += 1;
+                if eb.is_some() {
+                    own[n] = ebp0;
+                    own[n + 1] = ebx0;
+                    n += 2;
+                }
+                let w = fr(a, &own[..n]);
+                match pre.len() {
+                    0 => cx_p1(f as usize, r, &w),
+                    3 => cx_p4(f as usize, r, &w),
+                    _ => cx_p5(f as usize, r, &w),
+                }
+            }
+            r.esi = r.esi.wrapping_add(4);
+            if (r.esi as i32) >= DIV_END as i32 {
+                break;
+            }
+        }
+        r.esi = esi0;
+        r.ebp = ebp0;
+        r.ebx = ebx0;
+    }
 }
 
 // ---- game_event_23 @ 0x68f9a0 (25 bytes): count ----
@@ -850,11 +906,7 @@ unsafe extern "C" fn port_diversions_on_game_event_18(r: &mut Pushad, a: *const 
 
     unsafe {
         cnt(ID_DIVERSIONS_ON_GAME_EVENT_18);
-        r.eax = div_walk(r.eax, |ecx, esi, _eax| {
-            let vt = rd(ecx as usize);
-            let f = rd(vt as usize + 0x84);
-            call_regs(f as usize, vt, ecx, f, esi, r.edi, &[r.edi])
-        });
+        div_run(r, a, 0x84, None, None, &[]);
     }
 }
 
@@ -878,11 +930,7 @@ unsafe extern "C" fn port_diversions_on_game_event_20(r: &mut Pushad, a: *const 
         if rd(DIV_ON) == 0 {
             return;
         }
-        r.eax = div_walk(r.eax, |ecx, esi, _eax| {
-            let vt = rd(ecx as usize);
-            let f = rd(vt as usize + 0x6c);
-            call_regs(f as usize, vt, ecx, f, esi, r.edi, &[r.edi])
-        });
+        div_run(r, a, 0x6c, None, None, &[]);
     }
 }
 
@@ -906,11 +954,7 @@ unsafe extern "C" fn port_diversions_on_game_event_21(r: &mut Pushad, a: *const 
         if rd(DIV_ON) == 0 {
             return;
         }
-        r.eax = div_walk(r.eax, |ecx, esi, _eax| {
-            let vt = rd(ecx as usize);
-            let f = rd(vt as usize + 0x70);
-            call_regs(f as usize, vt, ecx, f, esi, r.edi, &[r.edi])
-        });
+        div_run(r, a, 0x70, None, None, &[]);
     }
 }
 
@@ -934,11 +978,7 @@ unsafe extern "C" fn port_diversions_on_game_event_22(r: &mut Pushad, a: *const 
         if rd(DIV_ON) == 0 {
             return;
         }
-        r.eax = div_walk(r.eax, |ecx, esi, _eax| {
-            let vt = rd(ecx as usize);
-            let f = rd(vt as usize + 0x74);
-            call_regs(f as usize, vt, ecx, f, esi, r.edi, &[r.edi])
-        });
+        div_run(r, a, 0x74, None, None, &[]);
     }
 }
 
@@ -961,15 +1001,11 @@ unsafe extern "C" fn port_diversions_on_object_damaged(r: &mut Pushad, a: *const
 
     unsafe {
         cnt(ID_DIVERSIONS_ON_OBJECT_DAMAGED);
+        let (a0, a1, a2) = (*a, *a.add(1), *a.add(2));
         if rd(DIV_ON) == 0 {
             return;
         }
-        let (a0, a1, a2) = (*a, *a.add(1), *a.add(2));
-        r.eax = div_walk(r.eax, |ecx, esi, _eax| {
-            let vt = rd(ecx as usize);
-            let f = rd(vt as usize + 0x64);
-            call_regs(f as usize, f, ecx, a0, esi, r.edi, &[a0, a1, a2, r.edi])
-        });
+        div_run(r, a, 0x64, Some((a1, a2)), Some(a0), &[a0, a1, a2]);
     }
 }
 
@@ -992,15 +1028,11 @@ unsafe extern "C" fn port_diversions_on_vehicle_destroyed(r: &mut Pushad, a: *co
 
     unsafe {
         cnt(ID_DIVERSIONS_ON_VEHICLE_DESTROYED);
+        let (a0, a1, a2) = (*a, *a.add(1), *a.add(2));
         if rd(DIV_ON) == 0 {
             return;
         }
-        let (a0, a1, a2) = (*a, *a.add(1), *a.add(2));
-        r.eax = div_walk(r.eax, |ecx, esi, _eax| {
-            let vt = rd(ecx as usize);
-            let f = rd(vt as usize + 0x5c);
-            call_regs(f as usize, f, ecx, a0, esi, r.edi, &[a0, a1, a2, r.edi])
-        });
+        div_run(r, a, 0x5c, Some((a1, a2)), Some(a0), &[a0, a1, a2]);
     }
 }
 
@@ -1023,15 +1055,11 @@ unsafe extern "C" fn port_diversions_on_object_killed(r: &mut Pushad, a: *const 
 
     unsafe {
         cnt(ID_DIVERSIONS_ON_OBJECT_KILLED);
+        let (a0, a1, a2) = (*a, *a.add(1), *a.add(2));
         if rd(DIV_ON) == 0 {
             return;
         }
-        let (a0, a1, a2) = (*a, *a.add(1), *a.add(2));
-        r.eax = div_walk(r.eax, |ecx, esi, _eax| {
-            let vt = rd(ecx as usize);
-            let f = rd(vt as usize + 0x58);
-            call_regs(f as usize, f, ecx, a0, esi, r.edi, &[a0, a1, a2, r.edi])
-        });
+        div_run(r, a, 0x58, Some((a1, a2)), Some(a0), &[a0, a1, a2]);
     }
 }
 
@@ -1054,15 +1082,11 @@ unsafe extern "C" fn port_diversions_on_game_event_15(r: &mut Pushad, a: *const 
 
     unsafe {
         cnt(ID_DIVERSIONS_ON_GAME_EVENT_15);
+        let (a0, a1, a2, a3) = (*a, *a.add(1), *a.add(2), *a.add(3));
         if rd(DIV_ON) == 0 {
             return;
         }
-        let (a0, a1, a2, a3) = (*a, *a.add(1), *a.add(2), *a.add(3));
-        r.eax = div_walk(r.eax, |ecx, esi, _eax| {
-            let vt = rd(ecx as usize);
-            let f = rd(vt as usize + 0x68);
-            call_regs(f as usize, f, ecx, a0, esi, r.edi, &[a0, a1, a2, a3, r.edi])
-        });
+        div_run(r, a, 0x68, Some((a2, a3)), Some(a0), &[a0, a1, a2, a3]);
     }
 }
 
@@ -1202,10 +1226,12 @@ unsafe extern "C" fn port_human_party_leader(r: &mut Pushad, a: *const u32) {
 
     unsafe {
         let h = r.edx;
+        let mut new_ecx = r.ecx;
         let v = if h == 0 {
             0
         } else {
             let ecx = rd(h as usize + 0x2a4);
+            new_ecx = ecx;
             if ecx == 0 {
                 h
             } else {
@@ -1214,6 +1240,7 @@ unsafe extern "C" fn port_human_party_leader(r: &mut Pushad, a: *const u32) {
             }
         };
         r.eax = pure_done(ID_HUMAN_PARTY_LEADER, r, a, 0, v);
+        r.ecx = new_ecx;
     }
 }
 
@@ -1447,6 +1474,8 @@ unsafe extern "C" fn port_traffic_record_activate(r: &mut Pushad, a: *const u32)
         wd(0x0215_D7A8, rd(0x0215_D7A8).wrapping_add(1));
         wd(rec + 4, 0);
         wd(rec, 0);
+        r.ecx = head_b;
+        r.edx = 0;
         if head_b == 0 {
             wd(rec, rec as u32);
             wd(rec + 4, rec as u32);
@@ -1457,6 +1486,7 @@ unsafe extern "C" fn port_traffic_record_activate(r: &mut Pushad, a: *const u32)
             wd(rec + 4, tail);
             wd(rec, head_b);
             let tail = rd(h + 4);
+            r.edx = tail;
             wd(tail as usize, rec as u32);
             wd(h + 4, rec as u32);
         }
@@ -2026,7 +2056,8 @@ unsafe extern "C" fn port_render_list0_add(r: &mut Pushad, a: *const u32) {
     unsafe {
         cnt(ID_RENDER_LIST0_ADD);
         let f = rd(0x00DB_80A4) as usize;
-        let n = call_regs(f, r.eax, r.ecx, r.edx, r.esi, r.edi, &[0x2784990]);
+        cx_p1(f, r, &fr(a, &[0x2784990]));
+        let n = r.eax;
         if n > 0x600 {
             wd(0x2784990, 0x600);
             r.eax = n;
@@ -2037,6 +2068,8 @@ unsafe extern "C" fn port_render_list0_add(r: &mut Pushad, a: *const u32) {
         wd(p + 0x4, *a.add(1));
         wd(p + 0x8, *a.add(2));
         wd(p + 0xc, *a.add(3));
+        r.ecx = *a.add(2);
+        r.edx = *a.add(3);
         r.eax = p as u32;
     }
 }
@@ -2061,7 +2094,8 @@ unsafe extern "C" fn port_render_list0b_add(r: &mut Pushad, a: *const u32) {
     unsafe {
         cnt(ID_RENDER_LIST0B_ADD);
         let f = rd(0x00DB_80A4) as usize;
-        let n = call_regs(f, r.eax, r.ecx, r.edx, r.esi, r.edi, &[0x2789998]);
+        cx_p1(f, r, &fr(a, &[0x2789998]));
+        let n = r.eax;
         if n > 0x400 {
             wd(0x2789998, 0x400);
             r.eax = n;
@@ -2072,6 +2106,8 @@ unsafe extern "C" fn port_render_list0b_add(r: &mut Pushad, a: *const u32) {
         wd(p + 0x4, *a.add(1));
         wd(p + 0x8, *a.add(2));
         wd(p + 0xc, *a.add(3));
+        r.ecx = *a.add(2);
+        r.edx = *a.add(3);
         r.eax = p as u32;
     }
 }
@@ -2096,7 +2132,8 @@ unsafe extern "C" fn port_render_list_vis_add(r: &mut Pushad, a: *const u32) {
     unsafe {
         cnt(ID_RENDER_LIST_VIS_ADD);
         let f = rd(0x00DB_80A4) as usize;
-        let n = call_regs(f, r.eax, r.ecx, r.edx, r.esi, r.edi, &[0x278c1a0]);
+        cx_p1(f, r, &fr(a, &[0x278c1a0]));
+        let n = r.eax;
         if n > 0x200 {
             wd(0x278c1a0, 0x200);
             r.eax = n;
@@ -2107,6 +2144,8 @@ unsafe extern "C" fn port_render_list_vis_add(r: &mut Pushad, a: *const u32) {
         wd(p + 0x4, *a.add(1));
         wd(p + 0x8, *a.add(2));
         wd(p + 0xc, 0);
+        r.ecx = *a.add(2);
+        r.edx = *a.add(1);
         r.eax = p as u32;
     }
 }
@@ -2131,7 +2170,8 @@ unsafe extern "C" fn port_render_list3_add(r: &mut Pushad, a: *const u32) {
     unsafe {
         cnt(ID_RENDER_LIST3_ADD);
         let f = rd(0x00DB_80A4) as usize;
-        let n = call_regs(f, r.eax, r.ecx, r.edx, r.esi, r.edi, &[0x278ec38]);
+        cx_p1(f, r, &fr(a, &[0x278ec38]));
+        let n = r.eax;
         if n > 0x20 {
             wd(0x278ec38, 0x20);
             r.eax = n;
@@ -2142,6 +2182,8 @@ unsafe extern "C" fn port_render_list3_add(r: &mut Pushad, a: *const u32) {
         wd(p + 0x4, *a.add(1));
         wd(p + 0x8, *a.add(2));
         wd(p + 0xc, 0);
+        r.ecx = *a.add(2);
+        r.edx = *a.add(1);
         r.eax = p as u32;
     }
 }
@@ -2165,7 +2207,8 @@ unsafe extern "C" fn port_render_list4_add(r: &mut Pushad, a: *const u32) {
     unsafe {
         cnt(ID_RENDER_LIST4_ADD);
         let f = rd(0x00DB_80A4) as usize;
-        let n = call_regs(f, r.eax, r.ecx, r.edx, r.esi, r.edi, &[0x278ed80]);
+        cx_p1(f, r, &fr(a, &[0x278ed80]));
+        let n = r.eax;
         if n > 0x10 {
             wd(0x278ed80, 0x10);
             r.eax = n;
@@ -2176,6 +2219,8 @@ unsafe extern "C" fn port_render_list4_add(r: &mut Pushad, a: *const u32) {
         wd(p + 0x4, *a.add(1));
         wd(p + 0x8, 0);
         wd(p + 0xc, 0);
+        r.ecx = 0;
+        r.edx = *a.add(1);
         r.eax = p as u32;
     }
 }
@@ -2200,7 +2245,8 @@ unsafe extern "C" fn port_render_list6_add(r: &mut Pushad, a: *const u32) {
     unsafe {
         cnt(ID_RENDER_LIST6_ADD);
         let f = rd(0x00DB_80A4) as usize;
-        let n = call_regs(f, r.eax, r.ecx, r.edx, r.esi, r.edi, &[0x2790d48]);
+        cx_p1(f, r, &fr(a, &[0x2790d48]));
+        let n = r.eax;
         if n > 0x96 {
             wd(0x2790d48, 0x96);
             r.eax = n;
@@ -2211,6 +2257,8 @@ unsafe extern "C" fn port_render_list6_add(r: &mut Pushad, a: *const u32) {
         wd(p + 0x4, *a.add(1));
         wd(p + 0x8, *a.add(2));
         wd(p + 0xc, 0);
+        r.ecx = *a.add(2);
+        r.edx = *a.add(1);
         r.eax = p as u32;
     }
 }
@@ -2235,7 +2283,8 @@ unsafe extern "C" fn port_render_list7_add(r: &mut Pushad, a: *const u32) {
     unsafe {
         cnt(ID_RENDER_LIST7_ADD);
         let f = rd(0x00DB_80A4) as usize;
-        let n = call_regs(f, r.eax, r.ecx, r.edx, r.esi, r.edi, &[0x2791840]);
+        cx_p1(f, r, &fr(a, &[0x2791840]));
+        let n = r.eax;
         if n > 0x8c {
             wd(0x2791840, 0x8c);
             r.eax = n;
@@ -2246,6 +2295,8 @@ unsafe extern "C" fn port_render_list7_add(r: &mut Pushad, a: *const u32) {
         wd(p + 0x4, *a.add(1));
         wd(p + 0x8, *a.add(2));
         wd(p + 0xc, *a.add(3));
+        r.ecx = *a.add(2);
+        r.edx = *a.add(3);
         r.eax = p as u32;
     }
 }
@@ -2271,7 +2322,11 @@ unsafe extern "C" fn port_render_list_small_add(r: &mut Pushad, a: *const u32) {
         cnt(ID_RENDER_LIST_SMALL_ADD);
         let f = rd(0x00DB_80A4) as usize;
         let esi = r.edi.wrapping_add(0x1400);
-        let n = call_regs(f, r.eax, r.ecx, r.edx, esi, r.edi, &[esi]);
+        let esi0 = r.esi;
+        r.esi = esi;
+        cx_p1(f, r, &fr(a, &[esi, esi0]));
+        r.esi = esi0;
+        let n = r.eax;
         if n > 0x100 {
             wd(esi as usize, 0x100);
             r.eax = n;
@@ -2282,6 +2337,8 @@ unsafe extern "C" fn port_render_list_small_add(r: &mut Pushad, a: *const u32) {
         wd(p + 4, *a.add(1));
         wd(p + 8, *a.add(2));
         wd(p + 0xc, 0);
+        r.ecx = *a.add(2);
+        r.edx = *a.add(1);
         r.eax = p as u32;
     }
 }
@@ -2614,42 +2671,48 @@ unsafe extern "C" fn port_cutscene_object_is_cutscene_vehicle(r: &mut Pushad, a:
 
     unsafe {
         cnt(ID_CUTSCENE_OBJECT_IS_CUTSCENE_VEHICLE);
-        let mut eax = r.eax;
+        let esi0 = r.esi;
         if rb(0x0252_7D14) == 0 {
-            r.eax = eax & !0xff;
+            r.eax &= !0xff;
             return;
         }
-        eax = rd(0x0252_7D10);
-        let mut esi = 0u32;
-        if (rd(eax as usize + 0xae8) as i32) <= 0 {
-            r.eax = eax & !0xff;
+        r.eax = rd(0x0252_7D10);
+        r.esi = 0;
+        if (rd(r.eax as usize + 0xae8) as i32) <= 0 {
+            r.eax &= !0xff;
+            r.esi = esi0;
             return;
         }
         loop {
-            let arr = rd(eax as usize + 0xae0);
-            let ecx = rd(arr as usize + esi as usize * 4);
-            let vt = rd(ecx as usize);
-            let f = rd(vt as usize + 0x34);
-            eax = call_regs(f as usize, f, ecx, vt, esi, r.edi, &[]);
-            if eax != 0 {
-                let c = rd(0x0252_7D10) as usize;
-                let arr = rd(c + 0xae0);
-                let ecx = rd(arr as usize + esi as usize * 4);
-                let vt = rd(ecx as usize);
-                let f = rd(vt as usize + 0x34);
-                eax = call_regs(f as usize, vt, ecx, f, esi, r.edi, &[]);
-                if rd(r.edi as usize + 0x44) == rd(eax as usize + 0x44) {
-                    r.eax = (eax & !0xff) | 1;
+            r.eax = rd(r.eax as usize + 0xae0);
+            r.ecx = rd(r.eax as usize + r.esi as usize * 4);
+            r.edx = rd(r.ecx as usize);
+            r.eax = rd(r.edx as usize + 0x34);
+            let f = r.eax as usize;
+            cx(f, r, &fr(a, &[esi0]));
+            if r.eax != 0 {
+                r.ecx = rd(0x0252_7D10);
+                r.edx = rd(r.ecx as usize + 0xae0);
+                r.ecx = rd(r.edx as usize + r.esi as usize * 4);
+                r.eax = rd(r.ecx as usize);
+                r.edx = rd(r.eax as usize + 0x34);
+                let f = r.edx as usize;
+                cx(f, r, &fr(a, &[esi0]));
+                r.ecx = rd(r.edi as usize + 0x44);
+                if r.ecx == rd(r.eax as usize + 0x44) {
+                    r.eax = (r.eax & !0xff) | 1;
+                    r.esi = esi0;
                     return;
                 }
             }
-            eax = rd(0x0252_7D10);
-            esi += 1;
-            if (esi as i32) >= rd(eax as usize + 0xae8) as i32 {
+            r.eax = rd(0x0252_7D10);
+            r.esi = r.esi.wrapping_add(1);
+            if (r.esi as i32) >= rd(r.eax as usize + 0xae8) as i32 {
                 break;
             }
         }
-        r.eax = eax & !0xff;
+        r.eax &= !0xff;
+        r.esi = esi0;
     }
 }
 
@@ -2748,12 +2811,20 @@ unsafe extern "C" fn port_camera_ctx_pred_fine_aim_crouch(r: &mut Pushad, a: *co
 
     unsafe {
         let h = r.ecx as usize;
+        let mut new_ecx = r.ecx;
         let v = if h == 0 {
             r.eax & !0xff
         } else {
-            (rd(h + 0x4c) == 1 && rb(h + 0x3cc) == 1 && rb(h + 0x1163) & 8 != 0 && (rd(h + 0xc0) >> 7) & 1 != 0) as u32
+            if rd(h + 0x4c) == 1 && rb(h + 0x3cc) == 1 && rb(h + 0x1163) & 8 != 0 {
+                let c = rd(h + 0xc0) >> 7;
+                new_ecx = c;
+                (c & 1 != 0) as u32
+            } else {
+                0
+            }
         };
         r.eax = pure_done(ID_CAMERA_CTX_PRED_FINE_AIM_CROUCH, r, a, 0, v);
+        r.ecx = new_ecx;
     }
 }
 
@@ -2776,6 +2847,7 @@ unsafe extern "C" fn port_camera_ctx_pred_freefall(r: &mut Pushad, a: *const u32
         let f = rd(r.eax as usize + 0xc0);
         let v = ((f >> 0x1d) & 1 != 0 && (f >> 0x1e) & 1 == 0) as u32;
         r.eax = pure_done(ID_CAMERA_CTX_PRED_FREEFALL, r, a, 0, v);
+        r.ecx = f >> 0x1d;
     }
 }
 
@@ -2802,10 +2874,12 @@ unsafe extern "C" fn port_camera_ctx_pred_falling(r: &mut Pushad, a: *const u32)
         let rig = rd(h + 0x5e0) as usize;
         let eax = rd(rig + 0x164);
         let fd = |h: usize| -> u32 { (rb(h + 0x591) == 6 && rd(h + 0xc8) & 0x1000 == 0) as u32 };
+        let mut new_ecx = r.ecx;
         let v = if eax == 0xFFFF_FFFF {
             fd(h)
         } else {
             let ecx = rd(0x00E9_0E44usize.wrapping_add((eax.wrapping_mul(3) as usize).wrapping_mul(4))) as i32;
+            new_ecx = ecx as u32;
             let l_e5 = if (eax as i32) < 0x39 { true } else { (eax as i32) > 0x3e };
             if !l_e5 {
                 eax & !0xff
@@ -2820,6 +2894,7 @@ unsafe extern "C" fn port_camera_ctx_pred_falling(r: &mut Pushad, a: *const u32)
             }
         };
         r.eax = pure_done(ID_CAMERA_CTX_PRED_FALLING, r, a, 0, v);
+        r.ecx = new_ecx;
     }
 }
 

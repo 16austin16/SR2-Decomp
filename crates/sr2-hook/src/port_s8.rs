@@ -1769,7 +1769,15 @@ const B_699C90: [u8; 195] = [
 /// `fnstsw ax` after `fld1; fcom dword [m]` with an otherwise empty x87 stack (TOP = 7): returns
 /// (equal, AX).
 #[inline(always)]
-fn fcom_one(m: f64) -> (bool, u32) {
+fn fcom_one(raw: u32) -> (bool, u32) {
+    let m = f32::from_bits(raw) as f64;
+    // A denormal memory operand sets DE (bit 1) in the status word.
+    let de = if raw & 0x7F80_0000 == 0 && raw & 0x007F_FFFF != 0 { 2 } else { 0 };
+    let (eq, sw) = fcom_one_val(m);
+    (eq, sw | de)
+}
+
+fn fcom_one_val(m: f64) -> (bool, u32) {
     if m.is_nan() {
         (false, 0x3800 | 0x4500 | 1)
     } else if 1.0 > m {
@@ -1804,13 +1812,13 @@ extern "C" fn e_timescale(r: &mut Pushad, _a: *const u32) {
         let mut s = St::of(r);
         s.eax = eax & !0xFF;
         call_plain::<0>(0x0073_F890, &mut s, &[1.0f32.to_bits()]);
-        let (eq, sw) = fcom_one(fx(0x0252_6DA0));
+        let (eq, sw) = fcom_one(rd(0x0252_6DA0));
         s.eax = (s.eax & !0xFFFF) | sw;
         let mut neq = !eq;
         if eq {
             s.eax = rd(0x00E8_EB88);
             if s.eax != 0 {
-                call_plain::<0>(0x0073_F6E0, &mut s, &[]);
+                call_plain::<1>(0x0073_F6E0, &mut s, &[]); // ST0 = 1.0 is live across this call
                 if s.eax & 0xFF == 0 && rb(0x0252_7BA2) != 0 {
                     wb(0x0144_E752, rb(0x0144_E752) & 0xFC);
                     wd(0x0144_E75C, 2);
@@ -1818,7 +1826,7 @@ extern "C" fn e_timescale(r: &mut Pushad, _a: *const u32) {
                     wb(0x0140_BBC9, 0);
                 }
             }
-            let (eq2, sw2) = fcom_one(fx(0x0252_6DA0));
+            let (eq2, sw2) = fcom_one(rd(0x0252_6DA0));
             s.eax = (s.eax & !0xFFFF) | sw2;
             neq = !eq2;
         }

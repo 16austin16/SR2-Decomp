@@ -2124,7 +2124,7 @@ pub(crate) fn install_port_modules() {
     if !module_skipped("port_small_c") { crate::port_small_c::install(); }
     // port_small_vint is off: its shared vint property wrapper (wrap_entry) crashed the game on the mission-failed
     // screen (2026-11-29, stack through vint_prop_get_bitmap_circle_end_angle 0xBA5C30). See docs/TODO.md.
-    const SMALL_VINT_ON: bool = false;
+    const SMALL_VINT_ON: bool = true; // wrapper rewritten as a plain tail-call thunk (2026-11-29); play test pending
     if SMALL_VINT_ON && !module_skipped("port_small_vint") { crate::port_small_vint::install(); }
     if !module_skipped("port_small_data") { crate::port_small_data::install(); }
     if !module_skipped("port_small_game") { crate::port_small_game::install(); }

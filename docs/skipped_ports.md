@@ -151,3 +151,6 @@ Under 5 bytes: 0x6097C0.
   garages_load_table and 0x554E20 garage_exit_tutorial (garage marker and screen missing in game) and 15 activity
   ports led by 0x53D7C0 activity_info::load_from_table (Mayhem and other activities missing). To be redone.
 - port_small_vint (156 ports) is off: crash on the mission-failed screen through its shared wrapper.
+- 2026-11-29 fix round: 453 of the 725 judge-FAIL ports fixed and re-enabled; 272 remain EXCLUDED (see TODO.md).
+  New-port agents skipped mostly SEH / cookie / `and esp` frames, jump tables, ST0 returns, functions that pass
+  stack-local pointers to callees, and functions with many indirect call sites (lists in scratchpad/r13 reports).

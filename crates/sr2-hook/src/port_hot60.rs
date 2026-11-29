@@ -49,6 +49,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use core::arch::x86::*;
 
+use crate::port_hot57a::{xadd, xmul, xsub};
 use crate::portlib::*;
 use crate::{detour, log};
 
@@ -1200,10 +1201,10 @@ unsafe fn dist_sq_xz(a: usize, b: usize) -> f32 {
 /// The squared distance and the f32 `dz` the original keeps in a stack slot.
 unsafe fn dist_sq_dz(a: usize, b: usize) -> (f32, f32) {
     unsafe {
-        let dx = (fx(a) - fx(b)) as f32 as f64;
-        let dzf = (fx(a + 8) - fx(b + 8)) as f32;
+        let dx = xsub(fx(a), fx(b)) as f32 as f64;
+        let dzf = xsub(fx(a + 8), fx(b + 8)) as f32;
         let dz = dzf as f64;
-        ((dx * dx + dz * dz) as f32, dzf)
+        (xadd(xmul(dx, dx), xmul(dz, dz)) as f32, dzf)
     }
 }
 

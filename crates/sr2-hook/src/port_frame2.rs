@@ -1594,14 +1594,16 @@ extern "C" fn explosions_flush(out: *mut [u32; 7], x: usize) -> u32 {
         const COUNT: usize = 0x0252_6D08;
         const QUEUE: usize = 0x0261_E418;
         const REC: usize = 0x1D8;
+        let [e_c, e_d, _e_a, e_b, e_s, e_i, e_p] = *out;
         // stack cookie, as in the original's prologue
         wd(x + 0x3B04, rd(0x00E8_0B50) ^ x as u32);
         let n = rd(COUNT) as usize;
-        let mut edx = (*out)[1];
+        let (mut eax, mut edx) = (n as u32, e_d);
         if n != 0 {
             // the queue copy lives in the original's frame: buffer at x + 4, record i at x + 4 + i * 0x1D8
             let buf = x + 4;
-            call_regs(0x00CA_0850, 0, 0, 0, 0, 0, &[buf as u32, ga(QUEUE), (n as u32).wrapping_mul(REC as u32)]);
+            let r = call_xr(0x00CA_0850, buf as u32, e_c, e_d, e_b, e_s, n as u32, e_p, &[buf as u32, ga(QUEUE), (n as u32).wrapping_mul(REC as u32)]);
+            (eax, _, edx) = r;
             wd(COUNT, 0);
             let lookup = |h: u32| -> u32 {
                 if h == 0 {
@@ -1620,18 +1622,21 @@ extern "C" fn explosions_flush(out: *mut [u32; 7], x: usize) -> u32 {
                     (0usize, 0u32)
                 };
                 let edx_l = lookup(rd(r + 8));
-                let eax = lookup(rd(r + 4));
-                edx = rd(r);
-                call_regs(
+                let eax_l = lookup(rd(r + 4));
+                let edx_r = rd(r);
+                let ebx = (n - i) as u32;
+                let res = call_xr(
                     0x004C_2600,
-                    eax,
+                    eax_l,
                     (r + 0xC) as u32,
-                    edx,
-                    0,
-                    0,
+                    edx_r,
+                    ebx,
+                    (r + 0x44) as u32,
+                    edi as u32,
+                    ebp,
                     &[
-                        edx,
-                        eax,
+                        edx_r,
+                        eax_l,
                         edx_l,
                         (r + 0xC) as u32,
                         (r + 0x30) as u32,
@@ -1646,13 +1651,15 @@ extern "C" fn explosions_flush(out: *mut [u32; 7], x: usize) -> u32 {
                         rb(r + 0x1D5) as u32,
                     ],
                 );
+                (eax, _, edx) = res;
             }
         }
-        let ecx = rd(x + 0x3B04) ^ x as u32;
-        let eax = call_regs(0x00C9_604F, 0, ecx, 0, 0, 0, &[]);
-        (*out)[0] = ecx;
-        (*out)[1] = edx;
-        eax
+        // the saved registers are back (the pops) before the cookie check
+        let cookie = rd(x + 0x3B04) ^ x as u32;
+        let (a, c, d) = call_xr(0x00C9_604F, eax, cookie, edx, e_b, e_s, e_i, e_p, &[]);
+        (*out)[0] = c;
+        (*out)[1] = d;
+        a
     }
 }
 

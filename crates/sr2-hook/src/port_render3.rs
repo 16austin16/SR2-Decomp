@@ -28,6 +28,7 @@
 use std::arch::x86::*;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
+use crate::port_hot57a::{xadd as fxadd, xmul as fxmul};
 use crate::portlib::*;
 use crate::{detour, log};
 
@@ -796,7 +797,9 @@ extern "C" fn less_thunk() {
 // 0x530520 mesh_material_flags_or  (ECX = mesh ref -> EAX)
 // =================================================================================================
 
-unsafe fn flags_impl(r: usize) -> u32 {
+/// Returns (EAX, ECX, EDX): the OR of the flags; ECX = the mesh pointer and EDX = the list when there are
+/// no entries, else ECX = the last `flags & 0x28` and EDX = the list + 0xE + 0x10 per entry.
+unsafe fn flags_impl(r: usize) -> (u32, u32, u32) {
     unsafe {
         let mesh = rd(r) as usize;
         let (count, list) = if rd(r + 4) != 0 {
@@ -805,47 +808,54 @@ unsafe fn flags_impl(r: usize) -> u32 {
             (rh(mesh + 2), rd(mesh + 4) as usize)
         };
         if count == 0 {
-            return 0;
+            return (0, mesh as u32, list as u32);
         }
         let mats = rd(rd(mesh + 0xC) as usize + 4) as usize;
         let mut acc = 0u32;
+        let mut last = 0u32;
         let mut p = list.wrapping_add(0xE);
         for _ in 0..count {
             let m = rh(p) as usize * 0x18;
-            acc |= rb(mats.wrapping_add(m + 0x12)) as u32 & 0x28;
+            last = rb(mats.wrapping_add(m + 0x12)) as u32 & 0x28;
+            acc |= last;
             p = p.wrapping_add(0x10);
         }
-        acc
+        (acc, last, p as u32)
     }
 }
 
-extern "C" fn flags_rs(r: u32) -> u32 {
+extern "C" fn flags_rs(r: u32, out: *mut [u32; 3]) {
     unsafe {
         if !S_FLAGS.active() {
-            return flags_impl(r as usize);
+            let (a, c, d) = flags_impl(r as usize);
+            *out = [a, c, d];
+            return;
         }
         S_FLAGS.calls.fetch_add(1, Ordering::Relaxed);
         let orig = call_regs(S_FLAGS.orig.load(Ordering::Relaxed), 0, r, 0, 0, 0, &[]);
-        let mine = flags_impl(r as usize);
+        let (mine, c, d) = flags_impl(r as usize);
         if mine != orig {
             S_FLAGS.bad.fetch_add(1, Ordering::Relaxed);
         }
-        orig
+        *out = [orig, c, d];
     }
 }
 
 #[unsafe(naked)]
 extern "C" fn flags_thunk() {
     std::arch::naked_asm!(
-        "push ecx",
-        "push edx",
+        "sub esp, 12",
         xmm_save!(),
+        "lea edx, [esp + 128]",
+        "push edx",
         "push ecx",
         "call {f}",
-        "add esp, 4",
+        "add esp, 8",
         xmm_load!(),
-        "pop edx",
-        "pop ecx",
+        "mov eax, [esp]",
+        "mov ecx, [esp + 4]",
+        "mov edx, [esp + 8]",
+        "add esp, 12",
         "ret",
         f = sym flags_rs,
     )
@@ -920,6 +930,51 @@ extern "C" fn dist_thunk() {
 // 0xBE61B0 mat44_mul_sse  (ECX = &A, EDX = &B, stack &out, ret 4)
 // =================================================================================================
 
+/// SSE scalar-lane rules for a NaN operand: the first (destination) operand when it is a NaN, else the
+/// second, quieted. LLVM may swap the operands of a commutative op, so rows with NaNs go through these.
+#[inline(always)]
+fn sse_nan(a: f32, b: f32) -> Option<f32> {
+    if a.is_nan() {
+        Some(f32::from_bits(a.to_bits() | 0x0040_0000))
+    } else if b.is_nan() {
+        Some(f32::from_bits(b.to_bits() | 0x0040_0000))
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn smul(a: f32, b: f32) -> f32 {
+    sse_nan(a, b).unwrap_or(a * b)
+}
+
+#[inline(always)]
+fn sadd(a: f32, b: f32) -> f32 {
+    sse_nan(a, b).unwrap_or(a + b)
+}
+
+/// One output row computed lane by lane with the original's operand order (splat * B-row, accumulator
+/// first in each add): returns (acc, w * B3 term, x * B0 term).
+#[inline(always)]
+unsafe fn row_scalar(r: __m128, b0: __m128, b1: __m128, b2: __m128, b3: __m128) -> (__m128, __m128, __m128) {
+    unsafe {
+        let rr: [f32; 4] = std::mem::transmute(r);
+        let (b0, b1, b2, b3): ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) =
+            (std::mem::transmute(b0), std::mem::transmute(b1), std::mem::transmute(b2), std::mem::transmute(b3));
+        let (mut acc, mut t3, mut t0) = ([0f32; 4], [0f32; 4], [0f32; 4]);
+        for j in 0..4 {
+            let m1 = smul(rr[1], b1[j]);
+            t0[j] = smul(rr[0], b0[j]);
+            let a = sadd(m1, t0[j]);
+            let m2 = smul(rr[2], b2[j]);
+            let a = sadd(a, m2);
+            t3[j] = smul(rr[3], b3[j]);
+            acc[j] = sadd(a, t3[j]);
+        }
+        (std::mem::transmute(acc), std::mem::transmute(t3), std::mem::transmute(t0))
+    }
+}
+
 #[inline(always)]
 unsafe fn mat44_impl(a: usize, b: usize, out: usize, xs: *mut f32) {
     unsafe {
@@ -927,24 +982,31 @@ unsafe fn mat44_impl(a: usize, b: usize, out: usize, xs: *mut f32) {
         let b1 = _mm_loadu_ps((b + 0x10) as *const f32);
         let b2 = _mm_loadu_ps((b + 0x20) as *const f32);
         let b3 = _mm_loadu_ps((b + 0x30) as *const f32);
+        let bnan = _mm_movemask_ps(_mm_or_ps(_mm_or_ps(_mm_cmpunord_ps(b0, b0), _mm_cmpunord_ps(b1, b1)), _mm_or_ps(_mm_cmpunord_ps(b2, b2), _mm_cmpunord_ps(b3, b3))));
         let mut row = 0usize;
         while row < 4 {
             let r = _mm_loadu_ps((a + row * 16) as *const f32);
-            let mut acc = _mm_mul_ps(_mm_shuffle_ps::<0x55>(r, r), b1);
-            acc = _mm_add_ps(acc, _mm_mul_ps(_mm_shuffle_ps::<0x00>(r, r), b0));
-            acc = _mm_add_ps(acc, _mm_mul_ps(_mm_shuffle_ps::<0xAA>(r, r), b2));
-            acc = _mm_add_ps(acc, _mm_mul_ps(_mm_shuffle_ps::<0xFF>(r, r), b3));
+            let nan = bnan | _mm_movemask_ps(_mm_cmpunord_ps(r, r));
+            let (acc, t3, t0) = if nan != 0 {
+                row_scalar(r, b0, b1, b2, b3)
+            } else {
+                let mut acc = _mm_mul_ps(_mm_shuffle_ps::<0x55>(r, r), b1);
+                acc = _mm_add_ps(acc, _mm_mul_ps(_mm_shuffle_ps::<0x00>(r, r), b0));
+                acc = _mm_add_ps(acc, _mm_mul_ps(_mm_shuffle_ps::<0xAA>(r, r), b2));
+                let t3 = _mm_mul_ps(_mm_shuffle_ps::<0xFF>(r, r), b3);
+                (_mm_add_ps(acc, t3), t3, _mm_mul_ps(_mm_shuffle_ps::<0x00>(r, r), b0))
+            };
             _mm_storeu_ps((out + row * 16) as *mut f32, acc);
             if row == 2 {
                 // XMM6 keeps the last term of row 2
-                _mm_storeu_ps(xs.add(24), _mm_mul_ps(_mm_shuffle_ps::<0xFF>(r, r), b3));
+                _mm_storeu_ps(xs.add(24), t3);
             }
             if row == 3 {
                 // the original leaves XMM0 = row 3 of A, XMM1 = w * B3, XMM2 = x * B0, XMM3/4 = B2/B3,
                 // XMM5 = the result row (XMM7 untouched)
                 _mm_storeu_ps(xs, r);
-                _mm_storeu_ps(xs.add(4), _mm_mul_ps(_mm_shuffle_ps::<0xFF>(r, r), b3));
-                _mm_storeu_ps(xs.add(8), _mm_mul_ps(_mm_shuffle_ps::<0x00>(r, r), b0));
+                _mm_storeu_ps(xs.add(4), t3);
+                _mm_storeu_ps(xs.add(8), t0);
                 _mm_storeu_ps(xs.add(12), b2);
                 _mm_storeu_ps(xs.add(16), b3);
                 _mm_storeu_ps(xs.add(20), acc);
@@ -1017,11 +1079,11 @@ extern "C" fn mat44_thunk() {
 #[inline(always)]
 unsafe fn plane_impl(plane: usize, y: usize, x: usize, z: usize) -> f32 {
     unsafe {
-        let mut s = rf(plane + 4) as f64 * rf(y) as f64;
-        s += rf(x) as f64 * rf(plane) as f64;
-        s += rf(plane + 8) as f64 * rf(z) as f64;
+        let mut s = fxmul(rf(plane + 4) as f64, rf(y) as f64);
+        s = fxadd(s, fxmul(rf(x) as f64, rf(plane) as f64));
+        s = fxadd(s, fxmul(rf(plane + 8) as f64, rf(z) as f64));
         let t = s as f32;
-        (t as f64 + rf(plane + 0xC) as f64) as f32
+        fxadd(t as f64, rf(plane + 0xC) as f64) as f32
     }
 }
 

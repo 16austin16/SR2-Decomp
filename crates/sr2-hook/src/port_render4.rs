@@ -35,6 +35,7 @@
 use std::arch::x86::*;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
+use crate::port_hot57a::{R7, call_all, xadd, xmul, xsub};
 use crate::portlib::*;
 use crate::{detour, log};
 
@@ -960,48 +961,58 @@ extern "C" fn pset_thunk() {
 // =================================================================================================
 
 #[inline(always)]
-unsafe fn eye_impl(esi: usize, edi: usize) -> u32 {
+unsafe fn eye_impl(g: &mut R7) -> u32 {
     unsafe {
-        let eye = call_regs(GFX_STATE, 0, 0, 0, 0, 0, &[]) as usize;
+        let (esi, edi) = (g.esi as usize, g.edi as usize);
+        // call gfx_state (0xD22790) with the caller's registers; EAX = the eye vector, the rest as it leaves them
+        call_all(GFX_STATE, g, &[], false);
+        let eye = g.eax as usize;
         let d = [
-            (rf(eye) as f64 - rf(esi) as f64) as f32 as f64,
-            (rf(eye + 4) as f64 - rf(esi + 4) as f64) as f32 as f64,
-            (rf(eye + 8) as f64 - rf(esi + 8) as f64) as f32 as f64,
+            xsub(rf(eye) as f64, rf(esi) as f64) as f32 as f64,
+            xsub(rf(eye + 4) as f64, rf(esi + 4) as f64) as f32 as f64,
+            xsub(rf(eye + 8) as f64, rf(esi + 8) as f64) as f32 as f64,
         ];
-        let s = ((rf(edi + 4) as f64 * d[1] + rf(edi) as f64 * d[0]) + rf(edi + 8) as f64 * d[2]) as f32;
+        let s = xadd(xadd(xmul(rf(edi + 4) as f64, d[1]), xmul(rf(edi) as f64, d[0])), xmul(rf(edi + 8) as f64, d[2])) as f32;
         // fcomp, test ah 0x41, jne: taken when s <= limit or unordered
         (s > rf(EYE_FACING_MIN)) as u32
     }
 }
 
-extern "C" fn eye_rs(esi: u32, edi: u32) -> u32 {
+/// `blk` = the pushad block (EAX / ECX / EDX are written back).
+extern "C" fn eye_rs(blk: *mut [u32; 8]) {
     unsafe {
-        if !S_EYE.active() {
-            return eye_impl(esi as usize, edi as usize);
-        }
-        S_EYE.calls.fetch_add(1, Ordering::Relaxed);
-        let orig = call_regs(S_EYE.orig.load(Ordering::Relaxed), 0, 0, 0, esi, edi, &[]);
-        let mine = eye_impl(esi as usize, edi as usize);
-        if mine != orig {
-            S_EYE.bad.fetch_add(1, Ordering::Relaxed);
-        }
-        orig
+        // pushad order, lowest first: edi, esi, ebp, esp, ebx, edx, ecx, eax
+        let b = &mut *blk;
+        let mut g = R7 { eax: b[7], ecx: b[6], edx: b[5], ebx: b[4], esi: b[1], edi: b[0], ebp: b[2] };
+        let ins = g;
+        let mine = if !S_EYE.active() {
+            eye_impl(&mut g)
+        } else {
+            S_EYE.calls.fetch_add(1, Ordering::Relaxed);
+            let orig = call_regs(S_EYE.orig.load(Ordering::Relaxed), ins.eax, ins.ecx, ins.edx, ins.esi, ins.edi, &[]);
+            let mine = eye_impl(&mut g);
+            if mine != orig {
+                S_EYE.bad.fetch_add(1, Ordering::Relaxed);
+            }
+            orig
+        };
+        b[7] = mine;
+        b[6] = g.ecx;
+        b[5] = g.edx;
     }
 }
 
 #[unsafe(naked)]
 extern "C" fn eye_thunk() {
     std::arch::naked_asm!(
-        "push ecx",
-        "push edx",
+        "pushad",
+        "mov eax, esp",
         xmm_save!(),
-        "push edi",
-        "push esi",
+        "push eax",
         "call {f}",
-        "add esp, 8",
+        "add esp, 4",
         xmm_load!(),
-        "pop edx",
-        "pop ecx",
+        "popad",
         "ret",
         f = sym eye_rs,
     )
@@ -1032,8 +1043,16 @@ unsafe fn octant_impl(a: usize, v: usize, b: usize) {
     }
 }
 
-extern "C" fn octant_rs(a: u32, v: u32, b: u32) {
+extern "C" fn octant_rs(a: u32, v: u32, b: u32, xs: *mut u32) {
     unsafe {
+        // the original ends with XMM0 = 0 (xorps) and XMM1 = the z component (movss from memory)
+        for k in 0..4 {
+            *xs.add(k) = 0;
+        }
+        *xs.add(4) = rd(v as usize + 8);
+        *xs.add(5) = 0;
+        *xs.add(6) = 0;
+        *xs.add(7) = 0;
         if !S_OCT.active() {
             return octant_impl(a as usize, v as usize, b as usize);
         }
@@ -1053,6 +1072,7 @@ extern "C" fn octant_rs(a: u32, v: u32, b: u32) {
     }
 }
 
+/// EAX / EDX kept, ECX = the second output pointer (the original loads it from the stack at once).
 #[unsafe(naked)]
 extern "C" fn octant_thunk() {
     std::arch::naked_asm!(
@@ -1060,15 +1080,18 @@ extern "C" fn octant_thunk() {
         "push ecx",
         "push edx",
         xmm_save!(),
-        "push dword ptr [esp + 144]",
+        "lea ecx, [esp]",
+        "push ecx",
+        "push dword ptr [esp + 148]",
         "push edx",
         "push eax",
         "call {f}",
-        "add esp, 12",
+        "add esp, 16",
         xmm_load!(),
         "pop edx",
-        "pop ecx",
+        "add esp, 4",
         "pop eax",
+        "mov ecx, dword ptr [esp + 4]",
         "ret",
         f = sym octant_rs,
     )
@@ -1106,24 +1129,36 @@ unsafe fn const5_impl(v: usize) {
     }
 }
 
-extern "C" fn const5_rs(v: u32) {
+/// Returns (EAX, ECX, EDX) as the original leaves them: a cache hit ends with ECX = z, EDX = y (the
+/// last loads of the compare chain); a refresh with EAX = the command's address, ECX = 1.0 and
+/// EDX = the (quieted) z.
+extern "C" fn const5_rs(v: u32, out: *mut [u32; 3]) {
     let t = CONST5_TOTAL.load(Ordering::Relaxed);
     CONST5_TOTAL.store(t.wrapping_add(1), Ordering::Relaxed);
-    unsafe { const5_impl(v as usize) };
+    unsafe {
+        let vv = v as usize;
+        let hit = rd(vv) == rd(CONST5_CACHE) && rd(vv + 4) == rd(CONST5_CACHE + 4) && rd(vv + 8) == rd(CONST5_CACHE + 8);
+        let cursor = rd(CMD_CURSOR);
+        const5_impl(vv);
+        *out = if hit { [v, rd(vv + 8), rd(vv + 4)] } else { [cursor, 0x3F80_0000, rd(CONST5_CACHE + 8)] };
+    }
 }
 
 #[unsafe(naked)]
 extern "C" fn const5_thunk() {
     std::arch::naked_asm!(
-        "push ecx",
-        "push edx",
+        "sub esp, 12",
         xmm_save!(),
+        "lea edx, [esp + 128]",
+        "push edx",
         "push eax",
         "call {f}",
-        "add esp, 4",
+        "add esp, 8",
         xmm_load!(),
-        "pop edx",
-        "pop ecx",
+        "mov eax, [esp]",
+        "mov ecx, [esp + 4]",
+        "mov edx, [esp + 8]",
+        "add esp, 12",
         "ret",
         f = sym const5_rs,
     )

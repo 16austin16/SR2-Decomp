@@ -19,6 +19,7 @@
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
+use crate::port_hot57a::{Fx, R7, call_all, xadd, xdiv, xmul, xsub};
 use crate::portlib::*;
 use crate::{detour, log};
 
@@ -217,15 +218,19 @@ macro_rules! tail_thunk {
     };
 }
 
-/// Like `regs_thunk`, but after `popad` EAX is a function to call (0 = none), then `ret`.
+/// Like `regs_thunk`, but the Rust body returns a function to call (0 = none): the original's
+/// `push ecx; ...; call eax; pop ecx`. Two slots are reserved below the return address: the target (at
+/// block + 32, 0 = no call) and the saved ECX the original pushed (at block + 36, filled by the body);
+/// EAX is the body's own result unless the call is made (then it is the target, as in the original).
 macro_rules! call_thunk {
     ($name:ident, $f:ident) => {
         #[unsafe(naked)]
         extern "C" fn $name() {
             std::arch::naked_asm!(
+                "sub esp, 8",
                 "pushad",
                 "mov eax, esp",
-                "lea ecx, [esp + 36]",
+                "lea ecx, [esp + 44]",
                 "sub esp, 128",
                 "movups [esp + 0], xmm0",
                 "movups [esp + 16], xmm1",
@@ -248,11 +253,16 @@ macro_rules! call_thunk {
                 "movups xmm6, [esp + 96]",
                 "movups xmm7, [esp + 112]",
                 "add esp, 128",
+                "mov [esp + 32], eax",
                 "popad",
-                "test eax, eax",
-                "jz 2f",
+                "cmp dword ptr [esp], 0",
+                "je 2f",
+                "pop eax",
                 "call eax",
+                "pop ecx",
+                "ret",
                 "2:",
+                "add esp, 8",
                 "ret",
                 f = sym $f,
             )
@@ -699,6 +709,11 @@ unsafe fn smooth_begin(dur: u32) {
 extern "C" fn smooth_entry(_r: &mut Pushad, args: *const u32) {
     let p = *_r;
     let dur = unsafe { *args };
+    // the original ends with EAX / EDX = the camera position x / z it last loaded (ECX, EDI restored)
+    unsafe {
+        _r.eax = rd(0x025F_5B14);
+        _r.edx = rd(0x025F_5B1C);
+    }
     let Some((n, orig)) = shadowing(SMOOTH) else {
         unsafe { smooth_begin(dur) };
         return;
@@ -726,23 +741,33 @@ unsafe fn set_base(mode: u32, smooth: u8, dur: u32, ecx: u32, edx: u32) -> Plan 
     unsafe {
         wd(MODE_BASE, mode);
         if rd(MODE_COUNT) != 0 || rd(MODE_CUR) == mode {
+            set_fin(mode, ecx, edx);
             return Plan::default();
         }
         wd(CAM_FLAGS, rd(CAM_FLAGS) & !2);
         wd(MODE_CUR, mode);
         let mut edx = edx;
+        let mut ecx_c = ecx;
         let mut m = mode;
         if smooth != 0 {
-            smooth_begin(dur);
+            // the original calls camera_smooth_blend_begin (cdecl f32 on the stack); EDX is what it leaves
+            let mut g = R7 { eax: mode, ecx, edx, ..R7::default() };
+            call_all(0x004A_33F0, &mut g, &[q32(dur)], false);
+            edx = g.edx;
+            ecx_c = g.ecx;
             m = rd(MODE_CUR);
-            edx = rd(0x025F_5B1C);
         }
         let f = mode_enter_fn(m);
-        if f == 0 { Plan::default() } else { Plan { call: f, ecx, edx } }
+        if f == 0 {
+            set_fin(0, ecx, edx);
+            Plan::default()
+        } else {
+            Plan { call: f, ecx: ecx_c, edx }
+        }
     }
 }
 
-extern "C" fn set_base_entry(r: &mut Pushad, args: *const u32) {
+extern "C" fn set_base_entry(r: &mut Pushad, args: *const u32) -> u32 {
     let p = *r;
     let (smooth, dur) = unsafe { (*args as u8, *args.add(1)) };
     let plan = match shadowing(SET_BASE) {
@@ -762,11 +787,9 @@ extern "C" fn set_base_entry(r: &mut Pushad, args: *const u32) {
             )
         },
     };
-    r.eax = plan.call;
-    if plan.call != 0 {
-        r.ecx = plan.ecx;
-        r.edx = plan.edx;
-    }
+    // the saved ECX the original pushed and pops after its `call eax`
+    unsafe { *(r as *mut Pushad as *mut u32).add(9) = p.ecx };
+    plan_regs(r, &plan)
 }
 call_thunk!(set_base_thunk, set_base_entry);
 
@@ -775,28 +798,35 @@ const MODE_RANGES_BASE: [(usize, usize); 4] = MODE_RANGES;
 // --- 0x49EEC0 camera_mode_set_base_default (no args) ----------------------------------------------
 
 /// `set_base` with the mode 0x2526C20 and always a 0.4f blend ([0xDD1C50]).
-unsafe fn set_base_default(ecx: u32) -> Plan {
+unsafe fn set_base_default(ecx: u32, edx_in: u32) -> Plan {
     unsafe {
         let mode = rd(0x0252_6C20);
         wd(MODE_BASE, mode);
         if rd(MODE_COUNT) != 0 || rd(MODE_CUR) == mode {
+            set_fin(mode, ecx, edx_in);
             return Plan::default();
         }
         wd(CAM_FLAGS, rd(CAM_FLAGS) & !2);
         let dur = q32(rd(0x00DD_1C50));
         wd(MODE_CUR, mode);
-        smooth_begin(dur);
+        let mut g = R7 { eax: mode, ecx, edx: edx_in, ..R7::default() };
+        call_all(0x004A_33F0, &mut g, &[dur], false);
         let m = rd(MODE_CUR);
         let f = mode_enter_fn(m);
-        // The original's EDX here is 0x25F5B1C (the blend start's last load); ECX is the caller's.
-        if f == 0 { Plan::default() } else { Plan { call: f, ecx, edx: rd(0x025F_5B1C) } }
+        // EDX is what camera_smooth_blend_begin leaves; ECX is the caller's
+        if f == 0 {
+            set_fin(0, ecx, g.edx);
+            Plan::default()
+        } else {
+            Plan { call: f, ecx: g.ecx, edx: g.edx }
+        }
     }
 }
 
-extern "C" fn set_base_default_entry(r: &mut Pushad, _: *const u32) {
+extern "C" fn set_base_default_entry(r: &mut Pushad, _: *const u32) -> u32 {
     let p = *r;
     let plan = match shadowing(SET_BASE_DEF) {
-        None => unsafe { set_base_default(p.ecx) },
+        None => unsafe { set_base_default(p.ecx, p.edx) },
         Some((n, orig)) => unsafe {
             let old = rd(MODE_CUR);
             shadow_state(
@@ -808,15 +838,12 @@ extern "C" fn set_base_default_entry(r: &mut Pushad, _: *const u32) {
                     call_full(orig, &mut rr, [0; 4], false);
                     derived_plan(&rr, old)
                 },
-                || set_base_default(p.ecx),
+                || set_base_default(p.ecx, p.edx),
             )
         },
     };
-    r.eax = plan.call;
-    if plan.call != 0 {
-        r.ecx = plan.ecx;
-        r.edx = plan.edx;
-    }
+    unsafe { *(r as *mut Pushad as *mut u32).add(9) = p.ecx };
+    plan_regs(r, &plan)
 }
 call_thunk!(set_base_default_thunk, set_base_default_entry);
 
@@ -824,39 +851,54 @@ call_thunk!(set_base_default_thunk, set_base_default_entry);
 
 /// `while v > pi { v = (f32)(v - 2pi) }` then `while v < -pi { v = (f32)(v + 2pi) }`, with the
 /// double constants at 0xE5C160 (pi), 0xE5BF78 (2pi) and 0xE5C170 (-pi). A NaN skips both loops.
-unsafe fn angle_wrap(p: usize) {
+/// Returns the status word the last `fnstsw ax` left in AX (the sticky IE / DE / PE bits included).
+unsafe fn angle_wrap(p: usize) -> u32 {
     unsafe {
         let pi = rd64(0x00E5_C160);
         let two_pi = rd64(0x00E5_BF78);
         let neg_pi = rd64(0x00E5_C170);
-        let mut v = rf(p);
-        if v as f64 > pi {
+        let mut fx = Fx::default();
+        let v = fx.ld(rd(p));
+        let cc1 = fx.cmp(pi, v);
+        if cc1 == 0x100 {
             loop {
-                v = (v as f64 - two_pi) as f32;
-                wf(p, v);
-                if v as f64 <= pi || v.is_nan() {
+                let cur = fx.ld(rd(p));
+                let d = fx.sub(cur, two_pi);
+                let f = fx.st32(d);
+                wf(p, f);
+                let v1 = fx.ld(rd(p));
+                let cc = fx.cmp(v1, pi);
+                if cc & 0x4100 != 0 {
                     break;
                 }
             }
         }
-        let v0 = rf(p);
-        if (v0 as f64) < neg_pi {
-            let mut v = v0;
+        let v2 = fx.ld(rd(p));
+        let cc3 = fx.cmp(neg_pi, v2);
+        let mut sw = fx.sw(3, cc3);
+        if cc3 & 0x4100 == 0 {
             loop {
-                v = (v as f64 + two_pi) as f32;
-                wf(p, v);
-                if (v as f64) >= neg_pi || v.is_nan() {
+                let cur = fx.ld(rd(p));
+                let sum = fx.add(cur, two_pi);
+                let f = fx.st32(sum);
+                wf(p, f);
+                let v3 = fx.ld(rd(p));
+                let cc4 = fx.cmp(v3, neg_pi);
+                sw = fx.sw(2, cc4);
+                if cc4 != 0x100 {
                     break;
                 }
             }
         }
+        sw
     }
 }
 
 extern "C" fn angle_entry(r: &mut Pushad, _: *const u32) {
     let p = *r;
     let Some((n, orig)) = shadowing(ANGLE) else {
-        unsafe { angle_wrap(p.ecx as usize) };
+        let sw = unsafe { angle_wrap(p.ecx as usize) };
+        r.eax = (p.eax & 0xFFFF_0000) | sw;
         return;
     };
     unsafe {
@@ -865,7 +907,8 @@ extern "C" fn angle_entry(r: &mut Pushad, _: *const u32) {
         let mut rr = Regs::of(&p);
         rr.ecx = &mut a as *mut u32 as u32;
         call_full(orig, &mut rr, [0; 4], false);
-        angle_wrap(&mut b as *mut u32 as usize);
+        let sw = angle_wrap(&mut b as *mut u32 as usize);
+        r.eax = (p.eax & 0xFFFF_0000) | sw;
         if a != b {
             mismatch(ANGLE, n, format!("input {:#x}: original {a:#x}, Rust {b:#x}", rd(p.ecx as usize)));
         }
@@ -881,7 +924,8 @@ const COMMIT_RANGES: [(usize, usize); 5] =
 
 /// Flag 2 cleared, blend 1.0, the active params record (0xE9A638) loaded from the table row of
 /// the context, and the previous-request fields saved.
-unsafe fn commit_ctx() {
+/// Returns EAX / ECX / EDX as the original leaves them (the last previous-request copies).
+unsafe fn commit_ctx() -> (u32, u32, u32) {
     unsafe {
         wd(CAM_FLAGS, rd(CAM_FLAGS) & !2);
         wd(0x00E9_A5C8, 0x3F80_0000);
@@ -892,13 +936,17 @@ unsafe fn commit_ctx() {
         wd(0x00E9_A5D8, rd(0x00E9_A5C4));
         wd(0x00E9_A5DC, rd(0x00E9_A5C8));
         wb(0x0252_6B5A, 1);
+        (rd(0x00E9_A5C4), rd(0x00E9_A5C8), rd(0x00E9_A5C0))
     }
 }
 
 extern "C" fn commit_entry(r: &mut Pushad, _: *const u32) {
     let p = *r;
     let Some((n, orig)) = shadowing(COMMIT) else {
-        unsafe { commit_ctx() };
+        let (a, c, d) = unsafe { commit_ctx() };
+        r.eax = a;
+        r.ecx = c;
+        r.edx = d;
         return;
     };
     unsafe {
@@ -910,7 +958,12 @@ extern "C" fn commit_entry(r: &mut Pushad, _: *const u32) {
                 let mut rr = Regs::of(&p);
                 call_full(orig, &mut rr, [0; 4], false);
             },
-            || commit_ctx(),
+            || {
+                let (a, c, d) = commit_ctx();
+                r.eax = a;
+                r.ecx = c;
+                r.edx = d;
+            },
         );
     }
 }
@@ -930,7 +983,7 @@ const SET_TARGET_RANGES: [(usize, usize); 6] = [
 /// Store the target handle (also at 0x25F5BB0), snapshot the object's position / orientation (or
 /// the origin / identity at 0x252A6D0 / 0xEC5AE4), store the context unless 0x19, then either
 /// store the transition (mode EDX, duration > 0 or NaN) or commit.
-unsafe fn set_target(h: u32, mode: u32, ctx: u32, dur: u32) {
+unsafe fn set_target(h: u32, mode: u32, ctx: u32, dur: u32) -> (u32, u32, u32) {
     unsafe {
         wd(0x00E9_A5B8, h);
         wd(0x025F_5BB0, h);
@@ -942,17 +995,19 @@ unsafe fn set_target(h: u32, mode: u32, ctx: u32, dur: u32) {
             }
         }
         let src;
+        let eax;
         if obj != 0 {
             wd(0x025F_5BB4, rd(obj + 0x14));
             wd(0x025F_5BB8, rd(obj + 0x18));
-            wd(0x025F_5BBC, rd(obj + 0x1C));
+            eax = rd(obj + 0x1C);
+            wd(0x025F_5BBC, eax);
             src = obj + 0x20;
         } else {
             let x = rd(0x0252_A6D0);
-            let y = rd(0x0252_A6D4);
+            eax = rd(0x0252_A6D4);
             wd(0x025F_5BB4, x);
             let z = rd(0x0252_A6D8);
-            wd(0x025F_5BB8, y);
+            wd(0x025F_5BB8, eax);
             wd(0x025F_5BBC, z);
             src = 0x00EC_5AE4;
         }
@@ -961,14 +1016,21 @@ unsafe fn set_target(h: u32, mode: u32, ctx: u32, dur: u32) {
             wd(0x00E9_A5BC, ctx);
         }
         if mode != 0 {
-            let d = f32::from_bits(dur);
-            if d > 0.0 || d.is_nan() {
+            let mut fx = Fx::default();
+            let d = fx.ld(dur);
+            let cc = fx.cmp(d, 0.0);
+            let sw = fx.sw(2, cc);
+            // `test ah, 0x41; jnp`: the commit path is taken for dur < 0 or dur == 0
+            if !(cc == 0x100 || cc == 0x4000) {
                 wd(0x00E9_A5C4, q32(dur));
                 wd(0x00E9_A5C0, mode);
-                return;
+                return ((eax & 0xFFFF_0000) | sw, 0, mode);
             }
         }
-        commit_ctx();
+        // the original calls 0x49A670 (camera_follow_commit_context) and returns with what it leaves
+        let mut g = R7 { eax, ecx: 0, edx: mode, ..R7::default() };
+        call_all(0x0049_A670, &mut g, &[], false);
+        (g.eax, g.ecx, g.edx)
     }
 }
 
@@ -976,7 +1038,10 @@ extern "C" fn set_target_entry(r: &mut Pushad, args: *const u32) {
     let p = *r;
     let (ctx, dur) = unsafe { (*args, *args.add(1)) };
     let Some((n, orig)) = shadowing(SET_TARGET) else {
-        unsafe { set_target(p.eax, p.edx, ctx, dur) };
+        let (a, c, d) = unsafe { set_target(p.eax, p.edx, ctx, dur) };
+        r.eax = a;
+        r.ecx = c;
+        r.edx = d;
         return;
     };
     unsafe {
@@ -988,7 +1053,12 @@ extern "C" fn set_target_entry(r: &mut Pushad, args: *const u32) {
                 let mut rr = Regs::of(&p);
                 call_full(orig, &mut rr, [ctx, dur, 0, 0], false);
             },
-            || set_target(p.eax, p.edx, ctx, dur),
+            || {
+                let (a, c, d) = set_target(p.eax, p.edx, ctx, dur);
+                r.eax = a;
+                r.ecx = c;
+                r.edx = d;
+            },
         );
     }
 }
@@ -1064,72 +1134,123 @@ regs_thunk!(equals_thunk, equals_entry);
 
 // --- 0x49AB10 camera_human_context_classify (ESI = human) -----------------------------------------
 
-/// One of the 0x49A8xx-0x49AAxx predicates; they read the human from ECX, EDX or EAX (all are
-/// set), the answer is AL.
-unsafe fn pred(f: usize, h: u32) -> bool {
-    unsafe { call_regs(f, h, h, h, h, 0, &[]) as u8 != 0 }
+/// The caller's first eight stack words (the arguments a tail-jump target sees above its return address).
+#[inline(always)]
+unsafe fn caller_words(args: *const u32) -> [u32; 8] {
+    unsafe { [*args, *args.add(1), *args.add(2), *args.add(3), *args.add(4), *args.add(5), *args.add(6), *args.add(7)] }
 }
 
-/// The context 0-0x17 of a human, tests in the original's order (first hit wins).
-unsafe fn classify(h: u32) -> u32 {
+fn regs7(p: &Pushad) -> R7 {
+    R7 { eax: p.eax, ecx: p.ecx, edx: p.edx, ebx: p.ebx, esi: p.esi, edi: p.edi, ebp: p.ebp }
+}
+
+fn put7(r: &mut Pushad, g: &R7) {
+    r.eax = g.eax;
+    r.ecx = g.ecx;
+    r.edx = g.edx;
+    r.ebx = g.ebx;
+    r.esi = g.esi;
+    r.edi = g.edi;
+    r.ebp = g.ebp;
+}
+
+/// The context 0-0x17 of a human, tests in the original's order (first hit wins). Every predicate is
+/// called by address with the registers the original has at that point (what the earlier callees
+/// left included); the last step is a tail jump to 0x49EDB0 with the caller's stack words.
+unsafe fn classify(p: &Pushad, tail: &[u32; 8]) -> R7 {
     unsafe {
-        let hp = h as usize;
-        if h != 0 && rd(hp + 0xE88) != 0 {
-            return 0xA;
+        let mut g = regs7(p);
+        let h = p.esi as usize;
+        if p.esi != 0 && rd(h + 0xE88) != 0 {
+            g.eax = 0xA;
+            return g;
         }
-        let s = rb(hp + 0x595);
-        if s != 0 && s != 3 {
-            return 0xD;
+        let al = std::ptr::read_volatile((h + 0x595) as *const u8) as u32;
+        g.eax = (g.eax & !0xFF) | al;
+        if al != 0 && al != 3 {
+            g.eax = 0xD;
+            return g;
         }
-        if rb(hp + 0x591) == 5 {
-            return 0xC;
+        if rb(h + 0x591) == 5 {
+            g.eax = 0xC;
+            return g;
         }
-        if pred(0x0049_A8C0, h) {
-            return 0xE;
+        g.edx = g.esi;
+        call_all(0x0049_A8C0, &mut g, &[], false);
+        if g.eax as u8 != 0 {
+            g.eax = 0xE;
+            return g;
         }
-        if pred(0x0049_A870, h) {
-            return 9;
+        g.ecx = g.esi;
+        call_all(0x0049_A870, &mut g, &[], false);
+        if g.eax as u8 != 0 {
+            g.eax = 9;
+            return g;
         }
-        if rd(rd(hp + 0x5E0) as usize + 0x164) == 0x441 {
-            return 0xF;
+        g.eax = rd(g.esi as usize + 0x5E0);
+        if rd(g.eax as usize + 0x164) == 0x441 {
+            g.eax = 0xF;
+            return g;
         }
-        if pred(0x0049_A950, h) {
-            return 0x11;
+        call_all(0x0049_A950, &mut g, &[], false);
+        if g.eax as u8 != 0 {
+            g.eax = 0x11;
+            return g;
         }
-        if pred(0x0049_A920, h) {
-            return 0x10;
+        g.ecx = g.esi;
+        call_all(0x0049_A920, &mut g, &[], false);
+        if g.eax as u8 != 0 {
+            g.eax = 0x10;
+            return g;
         }
-        if pred(0x0049_A980, h) {
-            return 0x12;
+        call_all(0x0049_A980, &mut g, &[], false);
+        if g.eax as u8 != 0 {
+            g.eax = 0x12;
+            return g;
         }
-        if pred(0x0049_A9B0, h) {
-            return 0x16;
+        call_all(0x0049_A9B0, &mut g, &[], false);
+        if g.eax as u8 != 0 {
+            g.eax = 0x16;
+            return g;
         }
-        if pred(0x0049_AA00, h) {
-            return 0x17;
+        g.eax = g.esi;
+        call_all(0x0049_AA00, &mut g, &[], false);
+        if g.eax as u8 != 0 {
+            g.eax = 0x17;
+            return g;
         }
-        if pred(0x0049_AA40, h) {
-            return 2;
+        g.eax = g.esi;
+        call_all(0x0049_AA40, &mut g, &[], false);
+        if g.eax as u8 != 0 {
+            g.eax = 2;
+            return g;
         }
-        if pred(0x0049_AA80, h) {
-            return 0x14;
+        g.eax = g.esi;
+        call_all(0x0049_AA80, &mut g, &[], false);
+        if g.eax as u8 != 0 {
+            g.eax = 0x14;
+            return g;
         }
-        if (rd(hp + 0xC0) >> 0x1E) & 1 != 0 {
-            return 0x15;
+        g.ecx = rd(g.esi as usize + 0xC0) >> 0x1E;
+        if g.ecx & 1 != 0 {
+            g.eax = 0x15;
+            return g;
         }
-        call_regs(0x0049_EDB0, 0, 0, 0, 0, 0, &[])
+        call_all(0x0049_EDB0, &mut g, tail, false);
+        g
     }
 }
 
-extern "C" fn classify_entry(r: &mut Pushad, _: *const u32) {
+extern "C" fn classify_entry(r: &mut Pushad, args: *const u32) {
     let p = *r;
-    let ours = unsafe { classify(p.esi) };
-    r.eax = ours;
+    let tail = unsafe { caller_words(args) };
+    let g = unsafe { classify(&p, &tail) };
+    put7(r, &g);
     if let Some((n, orig)) = shadowing(CLASSIFY) {
         let mut rr = Regs::of(&p);
         unsafe { call_full(orig, &mut rr, [0; 4], false) };
-        if rr.eax != ours {
-            mismatch(CLASSIFY, n, format!("human {:#x}: original {:#x}, Rust {ours:#x}", p.esi, rr.eax));
+        if rr.eax != g.eax {
+            mismatch(CLASSIFY, n, format!("human {:#x}: original {:#x}, Rust {:#x}", p.esi, rr.eax, g.eax));
             r.eax = rr.eax;
         }
     }
@@ -1138,58 +1259,59 @@ regs_thunk!(classify_thunk, classify_entry);
 
 // --- 0x49AAB0 camera_context_for_handle (ECX = handle) --------------------------------------------
 
-/// The seat logic of a vehicle (0x49AC10): the player's seat entry compared with the sentinel
-/// 0x33D630C, then by vehicle class 2 / 3 / 4 -> 8 / 6 / 5 (else [0xE99854]); a real occupant -> 7.
-unsafe fn vehicle_context(obj: u32) -> u32 {
+/// 0x19 for a null handle or stale object; a live human -> `call 0x49AB10` (ESI = the object, saved
+/// around it); a live vehicle -> tail jump to 0x49AC10 (EDX = the local player); any other live
+/// object -> 0xB. The callees are called by address, as the original does.
+unsafe fn context_for_handle(p: &Pushad, args: *const u32) -> R7 {
     unsafe {
-        let player = rd(LOCAL_PLAYER) as usize;
-        let info = rd(obj as usize + 0x84E4) as usize;
-        let seat = rd(player + 0xD78) as usize;
-        let class = rd(info + 0x9C);
-        let entry = rd(info.wrapping_add(seat.wrapping_mul(4)).wrapping_add(0x6F4));
-        if entry != rd(0x033D_630C) {
-            return 7;
-        }
-        match class {
-            2 => 8,
-            3 => 6,
-            4 => 5,
-            _ => rd(0x00E9_9854),
-        }
-    }
-}
-
-/// 0x19 for a null handle or stale object; a live human -> classify; a live vehicle -> seat
-/// logic; any other live object -> 0xB.
-unsafe fn context_for_handle(h: u32) -> u32 {
-    unsafe {
+        let h = p.ecx;
+        let mut g = regs7(p);
         if h == 0 {
-            return 0x19;
+            g.eax = 0x19;
+            return g;
         }
         let o = slot_object(h);
+        g.eax = o;
         if o == 0 {
-            return 0x19;
+            g.eax = 0x19;
+            return g;
         }
-        if rd(o as usize + 0x44) != h {
-            return 0x19;
+        if rd(o as usize + 0x44) == h {
+            match rd(o as usize + 0x4C) {
+                1 => {
+                    let ret = *args.sub(1);
+                    let w = caller_words(args);
+                    let words = [p.esi, ret, w[0], w[1], w[2], w[3], w[4], w[5]];
+                    g.esi = o;
+                    call_all(0x0049_AB10, &mut g, &words, false);
+                    g.esi = p.esi;
+                    return g;
+                }
+                5 => {
+                    g.edx = rd(LOCAL_PLAYER);
+                    call_all(0x0049_AC10, &mut g, &caller_words(args), false);
+                    return g;
+                }
+                _ => {
+                    g.eax = 0xB;
+                    return g;
+                }
+            }
         }
-        match rd(o as usize + 0x4C) {
-            1 => classify(o),
-            5 => vehicle_context(o),
-            _ => 0xB,
-        }
+        g.eax = 0x19;
+        g
     }
 }
 
-extern "C" fn ctx_handle_entry(r: &mut Pushad, _: *const u32) {
+extern "C" fn ctx_handle_entry(r: &mut Pushad, args: *const u32) {
     let p = *r;
-    let ours = unsafe { context_for_handle(p.ecx) };
-    r.eax = ours;
+    let g = unsafe { context_for_handle(&p, args) };
+    put7(r, &g);
     if let Some((n, orig)) = shadowing(CTX_HANDLE) {
         let mut rr = Regs::of(&p);
         unsafe { call_full(orig, &mut rr, [0; 4], false) };
-        if rr.eax != ours {
-            mismatch(CTX_HANDLE, n, format!("handle {:#x}: original {:#x}, Rust {ours:#x}", p.ecx, rr.eax));
+        if rr.eax != g.eax {
+            mismatch(CTX_HANDLE, n, format!("handle {:#x}: original {:#x}, Rust {:#x}", p.ecx, rr.eax, g.eax));
             r.eax = rr.eax;
         }
     }
@@ -1282,7 +1404,14 @@ extern "C" fn preset_entry(r: &mut Pushad, args: *const u32) {
                 }
             }
         }
-        shake_start(&s);
+        // camera_shake_start sees EAX = the preset record, ECX = its +0x10, EDX = its +0xC and the caller's
+        // other registers; EAX / ECX / EDX end as that call leaves them
+        let rec = 0x00F5_39E8usize.wrapping_add((p.eax as usize).wrapping_mul(0x18)) as u32;
+        let mut g = R7 { eax: rec, ecx: s.ecx, edx: rd(rec as usize + 0xC), ebx: p.ebx, esi: p.esi, edi: p.edi, ebp: p.ebp };
+        call_all(SHAKE_START, &mut g, &s.a, false);
+        r.eax = g.eax;
+        r.ecx = g.ecx;
+        r.edx = g.edx;
         // The original leaves the scaled float in the caller's argument slot.
         *(args as *mut u32) = t1;
     }
@@ -1343,21 +1472,37 @@ regs_thunk!(from_point_thunk, from_point_entry);
 
 /// d = (f32)(a - K[0xE5BFA0]); with d < 0.001 and -d < 0.001 (the constant at 0xDD5984): angle
 /// and radius 0. Otherwise angle = (f32)atan-helper((f32)(b / a)), radius = sqrtf((f32)(b*b + a*a)).
-unsafe fn polar(rec: usize, a: u32, b: u32) {
+/// Returns EAX / ECX / EDX as the original leaves them: the second `fnstsw` in AX (small case) or what
+/// the sqrt callee leaves (the large case; the original pushed ECX for it and never pops).
+unsafe fn polar(rec: usize, a: u32, b: u32, p: &Pushad) -> (u32, u32, u32) {
     unsafe {
-        let (a, b) = (f32::from_bits(a) as f64, f32::from_bits(b) as f64);
-        let d = (a - rd64(0x00E5_BFA0)) as f32 as f64;
-        let thr = rf(0x00DD_5984) as f64;
-        if d < thr && -d < thr {
+        let mut fx = Fx::default();
+        let af = fx.ld(a);
+        let df = xsub(af, rd64(0x00E5_BFA0)) as f32;
+        let thr = fx.ld(rd(0x00DD_5984));
+        let d = fx.ld(df.to_bits());
+        let cc1 = fx.cmp(d, thr);
+        let mut small = false;
+        let mut sw = 0;
+        if cc1 == 0x100 {
+            let cc2 = fx.cmp(-d, thr);
+            sw = fx.sw(1, cc2);
+            small = cc2 == 0x100;
+        }
+        if small {
             wf(rec + 0x18, 0.0);
             wf(rec + 0x1C, 0.0);
-            return;
+            return ((p.eax & 0xFFFF_0000) | sw, p.ecx, p.edx);
         }
-        let q = (b / a) as f32;
+        let bf = f32::from_bits(b) as f64;
+        let q = xdiv(bf, af) as f32;
         let ang = call_st0_in_out(ATAN_ST0, q as f64) as f32;
         wf(rec + 0x18, ang);
-        let s = (b * b + a * a) as f32;
-        wf(rec + 0x1C, sqrtf(s.to_bits()));
+        let s = xadd(xmul(bf, bf), xmul(af, af)) as f32;
+        let mut g = R7 { eax: p.eax, ecx: p.ecx, edx: p.edx, ebx: p.ebx, esi: p.esi, edi: p.edi, ebp: p.ebp };
+        let len = call_all(SQRTF_WRAPPER, &mut g, &[s.to_bits()], true) as f32;
+        wf(rec + 0x1C, len);
+        (g.eax, g.ecx, g.edx)
     }
 }
 
@@ -1365,7 +1510,10 @@ extern "C" fn polar_entry(r: &mut Pushad, args: *const u32) {
     let p = *r;
     let (a, b) = unsafe { (*args, *args.add(1)) };
     let Some((n, orig)) = shadowing(POLAR) else {
-        unsafe { polar(p.esi as usize, a, b) };
+        let (x, y, z) = unsafe { polar(p.esi as usize, a, b, &p) };
+        r.eax = x;
+        r.ecx = y;
+        r.edx = z;
         return;
     };
     let ranges = [(p.esi as usize + 0x18, 8)];
@@ -1378,7 +1526,12 @@ extern "C" fn polar_entry(r: &mut Pushad, args: *const u32) {
                 let mut rr = Regs::of(&p);
                 call_full(orig, &mut rr, [a, b, 0, 0], false);
             },
-            || polar(p.esi as usize, a, b),
+            || {
+                let (x, y, z) = polar(p.esi as usize, a, b, &p);
+                r.eax = x;
+                r.ecx = y;
+                r.edx = z;
+            },
         );
     }
 }

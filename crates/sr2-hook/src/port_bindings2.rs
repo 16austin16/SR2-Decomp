@@ -640,7 +640,9 @@ const BINDINGS: [Binding; 9] = [
 
 /// Install this module's replacements (called from hooks::install_all).
 pub fn install() {
-    let ok = BINDINGS.iter().filter(|b| replace_pinned(b.name, b.addr, b.body, b.f as usize)).count();
+    let early = crate::port_bindings5::lifted::install_early();
+    log(&format!("port_bindings2: {early} lifted ports installed first"));
+    let ok = BINDINGS.iter().filter(|b| !crate::port_bindings5::lifted::LIFTED.iter().any(|l| l.1 == b.addr)).filter(|b| replace_pinned(b.name, b.addr, b.body, b.f as usize)).count();
     log(&format!("port_bindings2: replaced {ok}/{} bindings with Rust", BINDINGS.len()));
 }
 

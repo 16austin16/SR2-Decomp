@@ -52,36 +52,40 @@ struct Pushad {
     eax: u32,
 }
 
-/// `pushad`, XMM1-7 saved, `entry(&mut block, &stack args, index)`, XMM1-7 restored, `popad`, `ret N`.
+/// `pushad`, XMM0-7 saved, `entry(&mut block, &stack args, index, &mut xmm0)`, XMM0-7 restored, `popad`, `ret N`.
 macro_rules! gthunk {
     ($name:ident, $idx:literal, $ret:literal) => {
         #[unsafe(naked)]
         extern "C" fn $name() {
             std::arch::naked_asm!(
                 "pushad",
-                "sub esp, 112",
-                "movups xmmword ptr [esp], xmm1",
-                "movups xmmword ptr [esp + 16], xmm2",
-                "movups xmmword ptr [esp + 32], xmm3",
-                "movups xmmword ptr [esp + 48], xmm4",
-                "movups xmmword ptr [esp + 64], xmm5",
-                "movups xmmword ptr [esp + 80], xmm6",
-                "movups xmmword ptr [esp + 96], xmm7",
-                "lea eax, [esp + 112]",
-                "lea ecx, [esp + 148]",
+                "sub esp, 128",
+                "movups xmmword ptr [esp], xmm0",
+                "movups xmmword ptr [esp + 16], xmm1",
+                "movups xmmword ptr [esp + 32], xmm2",
+                "movups xmmword ptr [esp + 48], xmm3",
+                "movups xmmword ptr [esp + 64], xmm4",
+                "movups xmmword ptr [esp + 80], xmm5",
+                "movups xmmword ptr [esp + 96], xmm6",
+                "movups xmmword ptr [esp + 112], xmm7",
+                "lea eax, [esp + 128]",
+                "lea ecx, [esp + 164]",
+                "mov edx, esp",
+                "push edx",
                 "push {idx}",
                 "push ecx",
                 "push eax",
                 "call {f}",
-                "add esp, 12",
-                "movups xmm1, xmmword ptr [esp]",
-                "movups xmm2, xmmword ptr [esp + 16]",
-                "movups xmm3, xmmword ptr [esp + 32]",
-                "movups xmm4, xmmword ptr [esp + 48]",
-                "movups xmm5, xmmword ptr [esp + 64]",
-                "movups xmm6, xmmword ptr [esp + 80]",
-                "movups xmm7, xmmword ptr [esp + 96]",
-                "add esp, 112",
+                "add esp, 16",
+                "movups xmm0, xmmword ptr [esp]",
+                "movups xmm1, xmmword ptr [esp + 16]",
+                "movups xmm2, xmmword ptr [esp + 32]",
+                "movups xmm3, xmmword ptr [esp + 48]",
+                "movups xmm4, xmmword ptr [esp + 64]",
+                "movups xmm5, xmmword ptr [esp + 80]",
+                "movups xmm6, xmmword ptr [esp + 96]",
+                "movups xmm7, xmmword ptr [esp + 112]",
+                "add esp, 128",
                 "popad",
                 $ret,
                 idx = const $idx,
@@ -89,6 +93,55 @@ macro_rules! gthunk {
             )
         }
     };
+}
+
+/// `init_default_pool` ends in a tail jump through the vtable, so its thunk must too: a placeholder dword
+/// under the `pushad` block receives the target (the callee, or a bare `ret` when the flag is off); after
+/// `popad` every register is the original's (EAX / EDX as the original loaded them) and `ret` jumps with
+/// the caller's return address and stack words untouched. XMM0-7 are restored as they were.
+macro_rules! tthunk {
+    ($name:ident, $idx:literal) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            std::arch::naked_asm!(
+                "push 0",
+                "pushad",
+                "sub esp, 128",
+                "movups xmmword ptr [esp], xmm0",
+                "movups xmmword ptr [esp + 16], xmm1",
+                "movups xmmword ptr [esp + 32], xmm2",
+                "movups xmmword ptr [esp + 48], xmm3",
+                "movups xmmword ptr [esp + 64], xmm4",
+                "movups xmmword ptr [esp + 80], xmm5",
+                "movups xmmword ptr [esp + 96], xmm6",
+                "movups xmmword ptr [esp + 112], xmm7",
+                "lea eax, [esp + 128]",
+                "push {idx}",
+                "push eax",
+                "call {f}",
+                "add esp, 8",
+                "mov dword ptr [esp + 160], eax",
+                "movups xmm0, xmmword ptr [esp]",
+                "movups xmm1, xmmword ptr [esp + 16]",
+                "movups xmm2, xmmword ptr [esp + 32]",
+                "movups xmm3, xmmword ptr [esp + 48]",
+                "movups xmm4, xmmword ptr [esp + 64]",
+                "movups xmm5, xmmword ptr [esp + 80]",
+                "movups xmm6, xmmword ptr [esp + 96]",
+                "movups xmm7, xmmword ptr [esp + 112]",
+                "add esp, 128",
+                "popad",
+                "ret",
+                idx = const $idx,
+                f = sym entry_t,
+            )
+        }
+    };
+}
+
+#[unsafe(naked)]
+extern "C" fn ret_gadget() {
+    std::arch::naked_asm!("ret")
 }
 
 // --- the table ---------------------------------------------------------------------------------
@@ -125,6 +178,15 @@ struct Out {
     edx: u32,
 }
 
+/// What a call passes through besides EAX / ECX / EDX / ESI / EDI: XMM0 and the callee-saved EBX / EBP
+/// (a callee sees the entry values and the caller sees what it leaves, as in the original).
+#[derive(Clone, Copy)]
+struct Ext {
+    x: [u32; 4],
+    ebx: u32,
+    ebp: u32,
+}
+
 #[repr(C)]
 struct CallBlock {
     f: u32,
@@ -138,22 +200,29 @@ struct CallBlock {
     o_eax: u32,
     o_ecx: u32,
     o_edx: u32,
+    /// XMM0 in (before the call) and out (after it), at offset 44.
+    x: [u32; 4],
+    ebx: u32,
+    ebp: u32,
+    o_ebx: u32,
+    o_ebp: u32,
 }
 
-/// Call `f` with these registers (EAX, ECX, EDX, ESI, EDI) and stack arguments; EAX / ECX / EDX come
-/// back (EBX, EBP, ESI, EDI are the callee's to preserve).
-unsafe fn callx(f: usize, r: [u32; 5], args: &[u32]) -> Out {
+/// Call `f` with these registers (EAX, ECX, EDX, ESI, EDI), `ext` (XMM0, EBX, EBP) and stack arguments;
+/// EAX / ECX / EDX and `ext` come back (ESI and EDI are the callee's to preserve). The block pointer
+/// lives on the stack under the arguments, so a callee that leaves any register changed is tolerated.
+unsafe fn callx_x(f: usize, r: [u32; 5], args: &[u32], ext: &mut Ext) -> Out {
     let mut b = CallBlock {
         f: f as u32, eax: r[0], ecx: r[1], edx: r[2], esi: r[3], edi: r[4],
         args: args.as_ptr() as u32, nargs: args.len() as u32, o_eax: 0, o_ecx: 0, o_edx: 0,
+        x: ext.x, ebx: ext.ebx, ebp: ext.ebp, o_ebx: 0, o_ebp: 0,
     };
     unsafe {
         std::arch::asm!(
             "push ebx", "push ebp", "push esi", "push edi",
-            "mov ebx, eax",
-            "mov ebp, esp",
-            "mov ecx, [ebx + 28]",
-            "mov esi, [ebx + 24]",
+            "push eax",
+            "mov ecx, [eax + 28]",
+            "mov esi, [eax + 24]",
             "2:",
             "test ecx, ecx",
             "jz 3f",
@@ -161,11 +230,21 @@ unsafe fn callx(f: usize, r: [u32; 5], args: &[u32]) -> Out {
             "dec ecx",
             "jmp 2b",
             "3:",
-            "mov ecx, [ebx + 8]", "mov edx, [ebx + 12]", "mov esi, [ebx + 16]", "mov edi, [ebx + 20]",
-            "mov eax, [ebx + 4]",
-            "call dword ptr [ebx]",
-            "mov [ebx + 32], eax", "mov [ebx + 36], ecx", "mov [ebx + 40], edx",
-            "mov esp, ebp",
+            "call 6f",
+            "jmp 8f",
+            "6:",
+            "push dword ptr [eax]",
+            "movups xmm0, xmmword ptr [eax + 44]",
+            "mov ecx, [eax + 8]", "mov edx, [eax + 12]", "mov esi, [eax + 16]", "mov edi, [eax + 20]",
+            "mov ebp, [eax + 64]", "mov ebx, [eax + 60]",
+            "mov eax, [eax + 4]",
+            "ret",
+            "8:",
+            "xchg eax, [esp]",
+            "mov [eax + 36], ecx", "mov [eax + 40], edx", "mov [eax + 68], ebx", "mov [eax + 72], ebp",
+            "movups xmmword ptr [eax + 44], xmm0",
+            "pop ecx",
+            "mov [eax + 32], ecx",
             "pop edi", "pop esi", "pop ebp", "pop ebx",
             inout("eax") &mut b as *mut CallBlock => _,
             lateout("ecx") _,
@@ -173,12 +252,15 @@ unsafe fn callx(f: usize, r: [u32; 5], args: &[u32]) -> Out {
             clobber_abi("C"),
         );
     }
+    ext.x = b.x;
+    ext.ebx = b.o_ebx;
+    ext.ebp = b.o_ebp;
     Out { eax: b.o_eax, ecx: b.o_ecx, edx: b.o_edx }
 }
 
 /// The function's behaviour: `r` holds the entry registers.
 #[inline(always)]
-unsafe fn run(e: &E, r: &Pushad) -> Out {
+unsafe fn run(e: &E, r: &Pushad, x0: &mut Ext) -> Out {
     unsafe {
         let this = r.ecx as usize;
         let p = &e.p;
@@ -234,25 +316,15 @@ unsafe fn run(e: &E, r: &Pushad) -> Out {
                 }
                 Out { eax: 0, ..same }
             }
-            K_INIT => {
-                if rb(this + p[0] as usize) == 0 {
-                    return same;
-                }
-                if rd(this + p[1] as usize) == 0 {
-                    wd(this + p[2] as usize, p[3]);
-                }
-                let vt = rd(this);
-                let f = rd(vt as usize + p[4] as usize);
-                callx(f as usize, [vt, r.ecx, f, r.esi, r.edi], &[])
-            }
+            K_INIT => same, // its thunk is `tthunk` (a tail jump), not this function
             K_OVH => {
                 let vt = rd(this);
                 let f1 = rd(vt as usize + p[0] as usize);
-                let a = callx(f1 as usize, [vt, r.ecx, f1, r.ecx, r.edi], &[]);
+                let a = callx_x(f1 as usize, [vt, r.ecx, f1, r.ecx, r.edi], &[], x0);
                 let edi = a.eax.wrapping_mul(rd(this + p[1] as usize));
                 let vt2 = rd(this);
                 let f2 = rd(vt2 as usize + 4);
-                let b = callx(f2 as usize, [vt2, r.ecx, f2, r.ecx, edi], &[]);
+                let b = callx_x(f2 as usize, [vt2, r.ecx, f2, r.ecx, edi], &[], x0);
                 Out { eax: b.eax.wrapping_sub(edi), ecx: b.ecx, edx: b.edx }
             }
             K_STUB => {
@@ -309,14 +381,14 @@ fn write_ranges(e: &E, this: usize) -> [(usize, usize); 2] {
 
 #[cold]
 #[inline(never)]
-unsafe fn shadow_slow(idx: usize, r: &Pushad, args: *const u32) -> Out {
+unsafe fn shadow_slow(idx: usize, r: &Pushad, args: *const u32, x0: &mut Ext) -> Out {
     let e = &TABLE[idx];
     let st = &STATE[idx];
     let n = st.calls.fetch_add(1, Ordering::Relaxed);
     let orig = st.original.load(Ordering::Relaxed);
     unsafe {
         if orig == 0 {
-            return run(e, r);
+            return run(e, r, x0);
         }
         let rg = write_ranges(e, r.ecx as usize);
         let mut s0 = [0u8; 32];
@@ -344,15 +416,17 @@ unsafe fn shadow_slow(idx: usize, r: &Pushad, args: *const u32) -> Out {
         let nargs = (e.ret_n / 4) as usize;
         let a: &[u32] = if nargs == 0 { &[] } else { std::slice::from_raw_parts(args, nargs) };
         save(&mut s0);
-        let o = callx(orig, [r.eax, r.ecx, r.edx, r.esi, r.edi], a);
+        let mut xo = *x0;
+        let o = callx_x(orig, [r.eax, r.ecx, r.edx, r.esi, r.edi], a, &mut xo);
         save(&mut s1);
         restore(&s0);
-        let ours = run(e, r);
+        let ours = run(e, r, x0);
         save(&mut s2);
         if o == ours && s1[..total] == s2[..total] {
             return ours;
         }
         restore(&s1);
+        *x0 = xo;
         let m = st.mismatches.fetch_add(1, Ordering::Relaxed) + 1;
         if m <= 10 {
             log(&format!(
@@ -364,18 +438,44 @@ unsafe fn shadow_slow(idx: usize, r: &Pushad, args: *const u32) -> Out {
     }
 }
 
-extern "C" fn entry(r: &mut Pushad, args: *const u32, idx: u32) {
+extern "C" fn entry(r: &mut Pushad, args: *const u32, idx: u32, xmm0: &mut [u32; 4]) {
     let idx = idx as usize;
+    let mut ext = Ext { x: *xmm0, ebx: r.ebx, ebp: r.ebp };
     let out = unsafe {
         if STATE[idx].calls.load(Ordering::Relaxed) >= SHADOW_CALLS {
-            run(&TABLE[idx], r)
+            run(&TABLE[idx], r, &mut ext)
         } else {
-            shadow_slow(idx, r, args)
+            shadow_slow(idx, r, args, &mut ext)
         }
     };
+    *xmm0 = ext.x;
+    r.ebx = ext.ebx;
+    r.ebp = ext.ebp;
     r.eax = out.eax;
     r.ecx = out.ecx;
     r.edx = out.edx;
+}
+
+/// `init_default_pool`: the flag test and the default-size store, then the jump target (the vtable slot's
+/// function, with EAX = vtable and EDX = function as the original leaves them; a bare `ret` when the flag
+/// is off).
+extern "C" fn entry_t(r: &mut Pushad, idx: u32) -> usize {
+    let e = &TABLE[idx as usize];
+    let p = &e.p;
+    unsafe {
+        let this = r.ecx as usize;
+        if rb(this + p[0] as usize) == 0 {
+            return ret_gadget as *const () as usize;
+        }
+        if rd(this + p[1] as usize) == 0 {
+            wd(this + p[2] as usize, p[3]);
+        }
+        let vt = rd(this);
+        let f = rd(vt as usize + p[4] as usize);
+        r.eax = vt;
+        r.edx = f;
+        f as usize
+    }
 }
 
 const COUNT: usize = 814;
@@ -1209,7 +1309,7 @@ gthunk!(t3, 3, "ret");
 gthunk!(t4, 4, "ret");
 gthunk!(t5, 5, "ret");
 gthunk!(t6, 6, "ret");
-gthunk!(t7, 7, "ret");
+tthunk!(t7, 7);
 gthunk!(t8, 8, "ret");
 gthunk!(t9, 9, "ret");
 gthunk!(t10, 10, "ret");
@@ -1217,7 +1317,7 @@ gthunk!(t11, 11, "ret");
 gthunk!(t12, 12, "ret");
 gthunk!(t13, 13, "ret");
 gthunk!(t14, 14, "ret");
-gthunk!(t15, 15, "ret");
+tthunk!(t15, 15);
 gthunk!(t16, 16, "ret 4");
 gthunk!(t17, 17, "ret 4");
 gthunk!(t18, 18, "ret 4");
@@ -1242,7 +1342,7 @@ gthunk!(t36, 36, "ret");
 gthunk!(t37, 37, "ret");
 gthunk!(t38, 38, "ret");
 gthunk!(t39, 39, "ret");
-gthunk!(t40, 40, "ret");
+tthunk!(t40, 40);
 gthunk!(t41, 41, "ret");
 gthunk!(t42, 42, "ret");
 gthunk!(t43, 43, "ret");
@@ -1251,7 +1351,7 @@ gthunk!(t45, 45, "ret");
 gthunk!(t46, 46, "ret");
 gthunk!(t47, 47, "ret");
 gthunk!(t48, 48, "ret");
-gthunk!(t49, 49, "ret");
+tthunk!(t49, 49);
 gthunk!(t50, 50, "ret");
 gthunk!(t51, 51, "ret");
 gthunk!(t52, 52, "ret");
@@ -1260,7 +1360,7 @@ gthunk!(t54, 54, "ret");
 gthunk!(t55, 55, "ret");
 gthunk!(t56, 56, "ret");
 gthunk!(t57, 57, "ret");
-gthunk!(t58, 58, "ret");
+tthunk!(t58, 58);
 gthunk!(t59, 59, "ret");
 gthunk!(t60, 60, "ret");
 gthunk!(t61, 61, "ret");
@@ -1293,7 +1393,7 @@ gthunk!(t87, 87, "ret");
 gthunk!(t88, 88, "ret");
 gthunk!(t89, 89, "ret");
 gthunk!(t90, 90, "ret");
-gthunk!(t91, 91, "ret");
+tthunk!(t91, 91);
 gthunk!(t92, 92, "ret");
 gthunk!(t93, 93, "ret");
 gthunk!(t94, 94, "ret");
@@ -1302,7 +1402,7 @@ gthunk!(t96, 96, "ret");
 gthunk!(t97, 97, "ret");
 gthunk!(t98, 98, "ret");
 gthunk!(t99, 99, "ret");
-gthunk!(t100, 100, "ret");
+tthunk!(t100, 100);
 gthunk!(t101, 101, "ret");
 gthunk!(t102, 102, "ret");
 gthunk!(t103, 103, "ret");
@@ -1319,7 +1419,7 @@ gthunk!(t113, 113, "ret");
 gthunk!(t114, 114, "ret");
 gthunk!(t115, 115, "ret");
 gthunk!(t116, 116, "ret");
-gthunk!(t117, 117, "ret");
+tthunk!(t117, 117);
 gthunk!(t118, 118, "ret");
 gthunk!(t119, 119, "ret");
 gthunk!(t120, 120, "ret");
@@ -1328,7 +1428,7 @@ gthunk!(t122, 122, "ret");
 gthunk!(t123, 123, "ret");
 gthunk!(t124, 124, "ret");
 gthunk!(t125, 125, "ret");
-gthunk!(t126, 126, "ret");
+tthunk!(t126, 126);
 gthunk!(t127, 127, "ret");
 gthunk!(t128, 128, "ret");
 gthunk!(t129, 129, "ret");
@@ -1337,7 +1437,7 @@ gthunk!(t131, 131, "ret");
 gthunk!(t132, 132, "ret");
 gthunk!(t133, 133, "ret");
 gthunk!(t134, 134, "ret");
-gthunk!(t135, 135, "ret");
+tthunk!(t135, 135);
 gthunk!(t136, 136, "ret");
 gthunk!(t137, 137, "ret");
 gthunk!(t138, 138, "ret");
@@ -1346,7 +1446,7 @@ gthunk!(t140, 140, "ret");
 gthunk!(t141, 141, "ret");
 gthunk!(t142, 142, "ret");
 gthunk!(t143, 143, "ret");
-gthunk!(t144, 144, "ret");
+tthunk!(t144, 144);
 gthunk!(t145, 145, "ret");
 gthunk!(t146, 146, "ret");
 gthunk!(t147, 147, "ret");
@@ -1355,7 +1455,7 @@ gthunk!(t149, 149, "ret");
 gthunk!(t150, 150, "ret");
 gthunk!(t151, 151, "ret");
 gthunk!(t152, 152, "ret");
-gthunk!(t153, 153, "ret");
+tthunk!(t153, 153);
 gthunk!(t154, 154, "ret");
 gthunk!(t155, 155, "ret");
 gthunk!(t156, 156, "ret");
@@ -1364,7 +1464,7 @@ gthunk!(t158, 158, "ret");
 gthunk!(t159, 159, "ret");
 gthunk!(t160, 160, "ret");
 gthunk!(t161, 161, "ret");
-gthunk!(t162, 162, "ret");
+tthunk!(t162, 162);
 gthunk!(t163, 163, "ret");
 gthunk!(t164, 164, "ret");
 gthunk!(t165, 165, "ret");
@@ -1373,7 +1473,7 @@ gthunk!(t167, 167, "ret");
 gthunk!(t168, 168, "ret");
 gthunk!(t169, 169, "ret");
 gthunk!(t170, 170, "ret");
-gthunk!(t171, 171, "ret");
+tthunk!(t171, 171);
 gthunk!(t172, 172, "ret");
 gthunk!(t173, 173, "ret");
 gthunk!(t174, 174, "ret");
@@ -1382,7 +1482,7 @@ gthunk!(t176, 176, "ret");
 gthunk!(t177, 177, "ret");
 gthunk!(t178, 178, "ret");
 gthunk!(t179, 179, "ret");
-gthunk!(t180, 180, "ret");
+tthunk!(t180, 180);
 gthunk!(t181, 181, "ret");
 gthunk!(t182, 182, "ret");
 gthunk!(t183, 183, "ret");
@@ -1399,7 +1499,7 @@ gthunk!(t193, 193, "ret");
 gthunk!(t194, 194, "ret");
 gthunk!(t195, 195, "ret");
 gthunk!(t196, 196, "ret");
-gthunk!(t197, 197, "ret");
+tthunk!(t197, 197);
 gthunk!(t198, 198, "ret");
 gthunk!(t199, 199, "ret");
 gthunk!(t200, 200, "ret");
@@ -1424,7 +1524,7 @@ gthunk!(t218, 218, "ret");
 gthunk!(t219, 219, "ret");
 gthunk!(t220, 220, "ret");
 gthunk!(t221, 221, "ret");
-gthunk!(t222, 222, "ret");
+tthunk!(t222, 222);
 gthunk!(t223, 223, "ret");
 gthunk!(t224, 224, "ret");
 gthunk!(t225, 225, "ret");
@@ -1436,7 +1536,7 @@ gthunk!(t230, 230, "ret");
 gthunk!(t231, 231, "ret");
 gthunk!(t232, 232, "ret");
 gthunk!(t233, 233, "ret");
-gthunk!(t234, 234, "ret");
+tthunk!(t234, 234);
 gthunk!(t235, 235, "ret");
 gthunk!(t236, 236, "ret");
 gthunk!(t237, 237, "ret");
@@ -1445,7 +1545,7 @@ gthunk!(t239, 239, "ret");
 gthunk!(t240, 240, "ret");
 gthunk!(t241, 241, "ret");
 gthunk!(t242, 242, "ret");
-gthunk!(t243, 243, "ret");
+tthunk!(t243, 243);
 gthunk!(t244, 244, "ret");
 gthunk!(t245, 245, "ret");
 gthunk!(t246, 246, "ret");
@@ -1454,7 +1554,7 @@ gthunk!(t248, 248, "ret");
 gthunk!(t249, 249, "ret");
 gthunk!(t250, 250, "ret");
 gthunk!(t251, 251, "ret");
-gthunk!(t252, 252, "ret");
+tthunk!(t252, 252);
 gthunk!(t253, 253, "ret");
 gthunk!(t254, 254, "ret");
 gthunk!(t255, 255, "ret");
@@ -1474,7 +1574,7 @@ gthunk!(t268, 268, "ret");
 gthunk!(t269, 269, "ret");
 gthunk!(t270, 270, "ret");
 gthunk!(t271, 271, "ret");
-gthunk!(t272, 272, "ret");
+tthunk!(t272, 272);
 gthunk!(t273, 273, "ret");
 gthunk!(t274, 274, "ret");
 gthunk!(t275, 275, "ret");
@@ -1483,7 +1583,7 @@ gthunk!(t277, 277, "ret");
 gthunk!(t278, 278, "ret");
 gthunk!(t279, 279, "ret");
 gthunk!(t280, 280, "ret");
-gthunk!(t281, 281, "ret");
+tthunk!(t281, 281);
 gthunk!(t282, 282, "ret");
 gthunk!(t283, 283, "ret");
 gthunk!(t284, 284, "ret");
@@ -1492,7 +1592,7 @@ gthunk!(t286, 286, "ret");
 gthunk!(t287, 287, "ret");
 gthunk!(t288, 288, "ret");
 gthunk!(t289, 289, "ret");
-gthunk!(t290, 290, "ret");
+tthunk!(t290, 290);
 gthunk!(t291, 291, "ret");
 gthunk!(t292, 292, "ret");
 gthunk!(t293, 293, "ret");
@@ -1501,7 +1601,7 @@ gthunk!(t295, 295, "ret");
 gthunk!(t296, 296, "ret");
 gthunk!(t297, 297, "ret");
 gthunk!(t298, 298, "ret");
-gthunk!(t299, 299, "ret");
+tthunk!(t299, 299);
 gthunk!(t300, 300, "ret");
 gthunk!(t301, 301, "ret");
 gthunk!(t302, 302, "ret");
@@ -1510,7 +1610,7 @@ gthunk!(t304, 304, "ret");
 gthunk!(t305, 305, "ret");
 gthunk!(t306, 306, "ret");
 gthunk!(t307, 307, "ret");
-gthunk!(t308, 308, "ret");
+tthunk!(t308, 308);
 gthunk!(t309, 309, "ret");
 gthunk!(t310, 310, "ret");
 gthunk!(t311, 311, "ret");
@@ -1530,7 +1630,7 @@ gthunk!(t324, 324, "ret");
 gthunk!(t325, 325, "ret");
 gthunk!(t326, 326, "ret");
 gthunk!(t327, 327, "ret");
-gthunk!(t328, 328, "ret");
+tthunk!(t328, 328);
 gthunk!(t329, 329, "ret");
 gthunk!(t330, 330, "ret");
 gthunk!(t331, 331, "ret");
@@ -1539,7 +1639,7 @@ gthunk!(t333, 333, "ret");
 gthunk!(t334, 334, "ret");
 gthunk!(t335, 335, "ret");
 gthunk!(t336, 336, "ret");
-gthunk!(t337, 337, "ret");
+tthunk!(t337, 337);
 gthunk!(t338, 338, "ret");
 gthunk!(t339, 339, "ret");
 gthunk!(t340, 340, "ret");
@@ -1548,7 +1648,7 @@ gthunk!(t342, 342, "ret");
 gthunk!(t343, 343, "ret");
 gthunk!(t344, 344, "ret");
 gthunk!(t345, 345, "ret");
-gthunk!(t346, 346, "ret");
+tthunk!(t346, 346);
 gthunk!(t347, 347, "ret");
 gthunk!(t348, 348, "ret");
 gthunk!(t349, 349, "ret");
@@ -1557,7 +1657,7 @@ gthunk!(t351, 351, "ret");
 gthunk!(t352, 352, "ret");
 gthunk!(t353, 353, "ret");
 gthunk!(t354, 354, "ret");
-gthunk!(t355, 355, "ret");
+tthunk!(t355, 355);
 gthunk!(t356, 356, "ret");
 gthunk!(t357, 357, "ret");
 gthunk!(t358, 358, "ret");
@@ -1576,7 +1676,7 @@ gthunk!(t370, 370, "ret");
 gthunk!(t371, 371, "ret");
 gthunk!(t372, 372, "ret");
 gthunk!(t373, 373, "ret");
-gthunk!(t374, 374, "ret");
+tthunk!(t374, 374);
 gthunk!(t375, 375, "ret");
 gthunk!(t376, 376, "ret");
 gthunk!(t377, 377, "ret");
@@ -1585,7 +1685,7 @@ gthunk!(t379, 379, "ret");
 gthunk!(t380, 380, "ret");
 gthunk!(t381, 381, "ret");
 gthunk!(t382, 382, "ret");
-gthunk!(t383, 383, "ret");
+tthunk!(t383, 383);
 gthunk!(t384, 384, "ret");
 gthunk!(t385, 385, "ret");
 gthunk!(t386, 386, "ret");
@@ -1594,7 +1694,7 @@ gthunk!(t388, 388, "ret");
 gthunk!(t389, 389, "ret");
 gthunk!(t390, 390, "ret");
 gthunk!(t391, 391, "ret");
-gthunk!(t392, 392, "ret");
+tthunk!(t392, 392);
 gthunk!(t393, 393, "ret");
 gthunk!(t394, 394, "ret");
 gthunk!(t395, 395, "ret");
@@ -1606,7 +1706,7 @@ gthunk!(t400, 400, "ret");
 gthunk!(t401, 401, "ret");
 gthunk!(t402, 402, "ret");
 gthunk!(t403, 403, "ret");
-gthunk!(t404, 404, "ret");
+tthunk!(t404, 404);
 gthunk!(t405, 405, "ret");
 gthunk!(t406, 406, "ret");
 gthunk!(t407, 407, "ret");
@@ -1615,7 +1715,7 @@ gthunk!(t409, 409, "ret");
 gthunk!(t410, 410, "ret");
 gthunk!(t411, 411, "ret");
 gthunk!(t412, 412, "ret");
-gthunk!(t413, 413, "ret");
+tthunk!(t413, 413);
 gthunk!(t414, 414, "ret");
 gthunk!(t415, 415, "ret");
 gthunk!(t416, 416, "ret");
@@ -1624,7 +1724,7 @@ gthunk!(t418, 418, "ret");
 gthunk!(t419, 419, "ret");
 gthunk!(t420, 420, "ret");
 gthunk!(t421, 421, "ret");
-gthunk!(t422, 422, "ret");
+tthunk!(t422, 422);
 gthunk!(t423, 423, "ret");
 gthunk!(t424, 424, "ret");
 gthunk!(t425, 425, "ret");
@@ -1644,7 +1744,7 @@ gthunk!(t438, 438, "ret");
 gthunk!(t439, 439, "ret");
 gthunk!(t440, 440, "ret");
 gthunk!(t441, 441, "ret");
-gthunk!(t442, 442, "ret");
+tthunk!(t442, 442);
 gthunk!(t443, 443, "ret");
 gthunk!(t444, 444, "ret");
 gthunk!(t445, 445, "ret");
@@ -1653,7 +1753,7 @@ gthunk!(t447, 447, "ret");
 gthunk!(t448, 448, "ret");
 gthunk!(t449, 449, "ret");
 gthunk!(t450, 450, "ret");
-gthunk!(t451, 451, "ret");
+tthunk!(t451, 451);
 gthunk!(t452, 452, "ret");
 gthunk!(t453, 453, "ret");
 gthunk!(t454, 454, "ret");
@@ -1662,7 +1762,7 @@ gthunk!(t456, 456, "ret");
 gthunk!(t457, 457, "ret");
 gthunk!(t458, 458, "ret");
 gthunk!(t459, 459, "ret");
-gthunk!(t460, 460, "ret");
+tthunk!(t460, 460);
 gthunk!(t461, 461, "ret");
 gthunk!(t462, 462, "ret");
 gthunk!(t463, 463, "ret");
@@ -1682,7 +1782,7 @@ gthunk!(t476, 476, "ret");
 gthunk!(t477, 477, "ret");
 gthunk!(t478, 478, "ret");
 gthunk!(t479, 479, "ret");
-gthunk!(t480, 480, "ret");
+tthunk!(t480, 480);
 gthunk!(t481, 481, "ret");
 gthunk!(t482, 482, "ret");
 gthunk!(t483, 483, "ret");
@@ -1691,7 +1791,7 @@ gthunk!(t485, 485, "ret");
 gthunk!(t486, 486, "ret");
 gthunk!(t487, 487, "ret");
 gthunk!(t488, 488, "ret");
-gthunk!(t489, 489, "ret");
+tthunk!(t489, 489);
 gthunk!(t490, 490, "ret");
 gthunk!(t491, 491, "ret");
 gthunk!(t492, 492, "ret");
@@ -1719,7 +1819,7 @@ gthunk!(t513, 513, "ret");
 gthunk!(t514, 514, "ret");
 gthunk!(t515, 515, "ret");
 gthunk!(t516, 516, "ret");
-gthunk!(t517, 517, "ret");
+tthunk!(t517, 517);
 gthunk!(t518, 518, "ret");
 gthunk!(t519, 519, "ret");
 gthunk!(t520, 520, "ret");
@@ -1728,7 +1828,7 @@ gthunk!(t522, 522, "ret");
 gthunk!(t523, 523, "ret");
 gthunk!(t524, 524, "ret");
 gthunk!(t525, 525, "ret");
-gthunk!(t526, 526, "ret");
+tthunk!(t526, 526);
 gthunk!(t527, 527, "ret");
 gthunk!(t528, 528, "ret");
 gthunk!(t529, 529, "ret");
@@ -1737,7 +1837,7 @@ gthunk!(t531, 531, "ret");
 gthunk!(t532, 532, "ret");
 gthunk!(t533, 533, "ret");
 gthunk!(t534, 534, "ret");
-gthunk!(t535, 535, "ret");
+tthunk!(t535, 535);
 gthunk!(t536, 536, "ret");
 gthunk!(t537, 537, "ret");
 gthunk!(t538, 538, "ret");
@@ -1746,7 +1846,7 @@ gthunk!(t540, 540, "ret");
 gthunk!(t541, 541, "ret");
 gthunk!(t542, 542, "ret");
 gthunk!(t543, 543, "ret");
-gthunk!(t544, 544, "ret");
+tthunk!(t544, 544);
 gthunk!(t545, 545, "ret");
 gthunk!(t546, 546, "ret");
 gthunk!(t547, 547, "ret");
@@ -1755,7 +1855,7 @@ gthunk!(t549, 549, "ret");
 gthunk!(t550, 550, "ret");
 gthunk!(t551, 551, "ret");
 gthunk!(t552, 552, "ret");
-gthunk!(t553, 553, "ret");
+tthunk!(t553, 553);
 gthunk!(t554, 554, "ret");
 gthunk!(t555, 555, "ret");
 gthunk!(t556, 556, "ret");
@@ -1780,7 +1880,7 @@ gthunk!(t574, 574, "ret");
 gthunk!(t575, 575, "ret");
 gthunk!(t576, 576, "ret");
 gthunk!(t577, 577, "ret");
-gthunk!(t578, 578, "ret");
+tthunk!(t578, 578);
 gthunk!(t579, 579, "ret");
 gthunk!(t580, 580, "ret");
 gthunk!(t581, 581, "ret");
@@ -1789,7 +1889,7 @@ gthunk!(t583, 583, "ret");
 gthunk!(t584, 584, "ret");
 gthunk!(t585, 585, "ret");
 gthunk!(t586, 586, "ret");
-gthunk!(t587, 587, "ret");
+tthunk!(t587, 587);
 gthunk!(t588, 588, "ret");
 gthunk!(t589, 589, "ret");
 gthunk!(t590, 590, "ret");
@@ -1797,7 +1897,7 @@ gthunk!(t591, 591, "ret");
 gthunk!(t592, 592, "ret");
 gthunk!(t593, 593, "ret");
 gthunk!(t594, 594, "ret");
-gthunk!(t595, 595, "ret");
+tthunk!(t595, 595);
 gthunk!(t596, 596, "ret");
 gthunk!(t597, 597, "ret");
 gthunk!(t598, 598, "ret");
@@ -1814,7 +1914,7 @@ gthunk!(t608, 608, "ret");
 gthunk!(t609, 609, "ret");
 gthunk!(t610, 610, "ret");
 gthunk!(t611, 611, "ret");
-gthunk!(t612, 612, "ret");
+tthunk!(t612, 612);
 gthunk!(t613, 613, "ret");
 gthunk!(t614, 614, "ret");
 gthunk!(t615, 615, "ret");
@@ -1839,7 +1939,7 @@ gthunk!(t633, 633, "ret");
 gthunk!(t634, 634, "ret");
 gthunk!(t635, 635, "ret");
 gthunk!(t636, 636, "ret");
-gthunk!(t637, 637, "ret");
+tthunk!(t637, 637);
 gthunk!(t638, 638, "ret");
 gthunk!(t639, 639, "ret");
 gthunk!(t640, 640, "ret");
@@ -1848,7 +1948,7 @@ gthunk!(t642, 642, "ret");
 gthunk!(t643, 643, "ret");
 gthunk!(t644, 644, "ret");
 gthunk!(t645, 645, "ret");
-gthunk!(t646, 646, "ret");
+tthunk!(t646, 646);
 gthunk!(t647, 647, "ret");
 gthunk!(t648, 648, "ret");
 gthunk!(t649, 649, "ret");
@@ -1857,7 +1957,7 @@ gthunk!(t651, 651, "ret");
 gthunk!(t652, 652, "ret");
 gthunk!(t653, 653, "ret");
 gthunk!(t654, 654, "ret");
-gthunk!(t655, 655, "ret");
+tthunk!(t655, 655);
 gthunk!(t656, 656, "ret");
 gthunk!(t657, 657, "ret");
 gthunk!(t658, 658, "ret");
@@ -1882,7 +1982,7 @@ gthunk!(t676, 676, "ret");
 gthunk!(t677, 677, "ret");
 gthunk!(t678, 678, "ret");
 gthunk!(t679, 679, "ret");
-gthunk!(t680, 680, "ret");
+tthunk!(t680, 680);
 gthunk!(t681, 681, "ret");
 gthunk!(t682, 682, "ret");
 gthunk!(t683, 683, "ret");
@@ -1891,7 +1991,7 @@ gthunk!(t685, 685, "ret");
 gthunk!(t686, 686, "ret");
 gthunk!(t687, 687, "ret");
 gthunk!(t688, 688, "ret");
-gthunk!(t689, 689, "ret");
+tthunk!(t689, 689);
 gthunk!(t690, 690, "ret");
 gthunk!(t691, 691, "ret");
 gthunk!(t692, 692, "ret");
@@ -1916,7 +2016,7 @@ gthunk!(t710, 710, "ret");
 gthunk!(t711, 711, "ret");
 gthunk!(t712, 712, "ret");
 gthunk!(t713, 713, "ret");
-gthunk!(t714, 714, "ret");
+tthunk!(t714, 714);
 gthunk!(t715, 715, "ret");
 gthunk!(t716, 716, "ret");
 gthunk!(t717, 717, "ret");
@@ -1933,7 +2033,7 @@ gthunk!(t727, 727, "ret");
 gthunk!(t728, 728, "ret");
 gthunk!(t729, 729, "ret");
 gthunk!(t730, 730, "ret");
-gthunk!(t731, 731, "ret");
+tthunk!(t731, 731);
 gthunk!(t732, 732, "ret");
 gthunk!(t733, 733, "ret");
 gthunk!(t734, 734, "ret");
@@ -1942,7 +2042,7 @@ gthunk!(t736, 736, "ret");
 gthunk!(t737, 737, "ret");
 gthunk!(t738, 738, "ret");
 gthunk!(t739, 739, "ret");
-gthunk!(t740, 740, "ret");
+tthunk!(t740, 740);
 gthunk!(t741, 741, "ret");
 gthunk!(t742, 742, "ret");
 gthunk!(t743, 743, "ret");
@@ -2483,8 +2583,8 @@ mod tests {
                 if (t.o_ebx, t.o_esi, t.o_edi, t.o_ebp) != (o.o_ebx, o.o_esi, o.o_edi, o.o_ebp) || t.o_ebx != EBX_IN || t.o_ebp != EBP_IN || t.o_esi != r.esi || t.o_edi != r.edi {
                     err += &format!(" preserved registers: original ebx {:#x} esi {:#x} edi {:#x} ebp {:#x}, Rust ebx {:#x} esi {:#x} edi {:#x} ebp {:#x};", o.o_ebx, o.o_esi, o.o_edi, o.o_ebp, t.o_ebx, t.o_esi, t.o_edi, t.o_ebp);
                 }
-                if t.xmm[4..] != xmm_pattern()[4..] || o.xmm[4..] != xmm_pattern()[4..] {
-                    err += " xmm1-7 changed;";
+                if t.xmm != o.xmm || t.xmm[4..] != xmm_pattern()[4..] {
+                    err += " xmm0-7 differ;";
                 }
                 let od = ((o.top0 & 0x3800).wrapping_sub(o.top1 & 0x3800) & 0x3800) >> 11;
                 let td = ((t.top0 & 0x3800).wrapping_sub(t.top1 & 0x3800) & 0x3800) >> 11;

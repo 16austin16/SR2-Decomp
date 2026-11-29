@@ -31,6 +31,7 @@
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
+use crate::port_hot57a::{Fx, R7, call_all, call_all2, xadd, xdiv, xmul, xsub};
 use crate::portlib::*;
 use crate::{detour, log};
 
@@ -104,11 +105,13 @@ fn tgt(a: usize) -> usize {
     }
 }
 
+#[allow(dead_code)]
 unsafe fn cr(f: usize, eax: u32, ecx: u32, edx: u32, esi: u32, edi: u32, args: &[u32]) -> u32 {
     unsafe { call_regs(tgt(f), eax, ecx, edx, esi, edi, args) }
 }
 
 /// Call a game function that returns a double on ST0 (popped).
+#[allow(dead_code)]
 unsafe fn call_st0(f: usize, eax: u32, ecx: u32, edx: u32, esi: u32, edi: u32, args: &[u32]) -> f64 {
     let f = tgt(f);
     let mut block: [u32; 10] = [f as u32, ecx, edx, esi, edi, args.as_ptr() as u32, args.len() as u32, eax, 0, 0];
@@ -174,28 +177,30 @@ macro_rules! hot_thunk {
         extern "C" fn $name() {
             std::arch::naked_asm!(
                 "pushad",
-                "sub esp, 112",
-                "movups xmmword ptr [esp], xmm1",
-                "movups xmmword ptr [esp + 16], xmm2",
-                "movups xmmword ptr [esp + 32], xmm3",
-                "movups xmmword ptr [esp + 48], xmm4",
-                "movups xmmword ptr [esp + 64], xmm5",
-                "movups xmmword ptr [esp + 80], xmm6",
-                "movups xmmword ptr [esp + 96], xmm7",
-                "lea eax, [esp + 112]",
-                "lea ecx, [esp + 148]",
+                "sub esp, 128",
+                "movups xmmword ptr [esp], xmm0",
+                "movups xmmword ptr [esp + 16], xmm1",
+                "movups xmmword ptr [esp + 32], xmm2",
+                "movups xmmword ptr [esp + 48], xmm3",
+                "movups xmmword ptr [esp + 64], xmm4",
+                "movups xmmword ptr [esp + 80], xmm5",
+                "movups xmmword ptr [esp + 96], xmm6",
+                "movups xmmword ptr [esp + 112], xmm7",
+                "lea eax, [esp + 128]",
+                "lea ecx, [esp + 164]",
                 "push ecx",
                 "push eax",
                 "call {f}",
                 "add esp, 8",
-                "movups xmm1, xmmword ptr [esp]",
-                "movups xmm2, xmmword ptr [esp + 16]",
-                "movups xmm3, xmmword ptr [esp + 32]",
-                "movups xmm4, xmmword ptr [esp + 48]",
-                "movups xmm5, xmmword ptr [esp + 64]",
-                "movups xmm6, xmmword ptr [esp + 80]",
-                "movups xmm7, xmmword ptr [esp + 96]",
-                "add esp, 112",
+                "movups xmm0, xmmword ptr [esp]",
+                "movups xmm1, xmmword ptr [esp + 16]",
+                "movups xmm2, xmmword ptr [esp + 32]",
+                "movups xmm3, xmmword ptr [esp + 48]",
+                "movups xmm4, xmmword ptr [esp + 64]",
+                "movups xmm5, xmmword ptr [esp + 80]",
+                "movups xmm6, xmmword ptr [esp + 96]",
+                "movups xmm7, xmmword ptr [esp + 112]",
+                "add esp, 128",
                 "popad",
                 $ret,
                 f = sym $f,
@@ -211,29 +216,73 @@ macro_rules! hot_thunk_x0 {
         extern "C" fn $name() {
             std::arch::naked_asm!(
                 "pushad",
-                "sub esp, 112",
-                "movups xmmword ptr [esp], xmm1",
-                "movups xmmword ptr [esp + 16], xmm2",
-                "movups xmmword ptr [esp + 32], xmm3",
-                "movups xmmword ptr [esp + 48], xmm4",
-                "movups xmmword ptr [esp + 64], xmm5",
-                "movups xmmword ptr [esp + 80], xmm6",
-                "movups xmmword ptr [esp + 96], xmm7",
-                "lea eax, [esp + 112]",
-                "lea ecx, [esp + 148]",
+                "sub esp, 128",
+                "movups xmmword ptr [esp + 16], xmm1",
+                "movups xmmword ptr [esp + 32], xmm2",
+                "movups xmmword ptr [esp + 48], xmm3",
+                "movups xmmword ptr [esp + 64], xmm4",
+                "movups xmmword ptr [esp + 80], xmm5",
+                "movups xmmword ptr [esp + 96], xmm6",
+                "movups xmmword ptr [esp + 112], xmm7",
+                "lea eax, [esp + 128]",
+                "lea ecx, [esp + 164]",
                 "push ecx",
                 "push eax",
                 "call {f}",
                 "add esp, 8",
-                "movups xmm1, xmmword ptr [esp]",
-                "movups xmm2, xmmword ptr [esp + 16]",
-                "movups xmm3, xmmword ptr [esp + 32]",
-                "movups xmm4, xmmword ptr [esp + 48]",
-                "movups xmm5, xmmword ptr [esp + 64]",
-                "movups xmm6, xmmword ptr [esp + 80]",
-                "movups xmm7, xmmword ptr [esp + 96]",
-                "movd xmm0, dword ptr [esp + 124]",
-                "add esp, 112",
+                "movups xmm1, xmmword ptr [esp + 16]",
+                "movups xmm2, xmmword ptr [esp + 32]",
+                "movups xmm3, xmmword ptr [esp + 48]",
+                "movups xmm4, xmmword ptr [esp + 64]",
+                "movups xmm5, xmmword ptr [esp + 80]",
+                "movups xmm6, xmmword ptr [esp + 96]",
+                "movups xmm7, xmmword ptr [esp + 112]",
+                "movd xmm0, dword ptr [esp + 140]",
+                "add esp, 128",
+                "popad",
+                $ret,
+                f = sym $f,
+            )
+        }
+    };
+}
+
+/// Same as `hot_thunk`, and ST0 = the f32 in the dword below the block when the dword below that is
+/// non-zero (a tail callee may leave nothing on the x87 stack). XMM0 is saved at `block - 136`.
+macro_rules! hot_thunk_fp {
+    ($name:ident, $f:ident, $ret:literal) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            std::arch::naked_asm!(
+                "pushad",
+                "sub esp, 136",
+                "movups xmmword ptr [esp], xmm0",
+                "movups xmmword ptr [esp + 16], xmm1",
+                "movups xmmword ptr [esp + 32], xmm2",
+                "movups xmmword ptr [esp + 48], xmm3",
+                "movups xmmword ptr [esp + 64], xmm4",
+                "movups xmmword ptr [esp + 80], xmm5",
+                "movups xmmword ptr [esp + 96], xmm6",
+                "movups xmmword ptr [esp + 112], xmm7",
+                "lea eax, [esp + 136]",
+                "lea ecx, [esp + 172]",
+                "push ecx",
+                "push eax",
+                "call {f}",
+                "add esp, 8",
+                "movups xmm0, xmmword ptr [esp]",
+                "movups xmm1, xmmword ptr [esp + 16]",
+                "movups xmm2, xmmword ptr [esp + 32]",
+                "movups xmm3, xmmword ptr [esp + 48]",
+                "movups xmm4, xmmword ptr [esp + 64]",
+                "movups xmm5, xmmword ptr [esp + 80]",
+                "movups xmm6, xmmword ptr [esp + 96]",
+                "movups xmm7, xmmword ptr [esp + 112]",
+                "cmp dword ptr [esp + 132], 0",
+                "je 3f",
+                "fld dword ptr [esp + 128]",
+                "3:",
+                "add esp, 136",
                 "popad",
                 $ret,
                 f = sym $f,
@@ -650,55 +699,120 @@ const C_BDEA30_CALLS: [usize; 0] = [];
 // EDI = &A (mat33 at +0, pos at +0x24), ESI = &out (12 floats), stack (&B), ret 4. EAX = ESI.
 // out.rot = A.rot x B.rot (0xBE2F50), out.pos = (B.pos * A.rot) (0x406810) + A.pos. Everything is
 // read before the first write, so `out` may alias A or B.
+// Both callees return their result pointer in EAX and the original reads through THAT pointer (and
+// through ESI / EDI as the callees left them); ECX / EDX end as the second callee leaves them.
 
-unsafe fn xform(a: u32, b: u32, out: u32) {
+unsafe fn xform(a: u32, b: u32, out: u32, ebp: u32, frame: u32) -> (u32, u32, u32) {
     unsafe {
-        let mut tmp = [0u32; 3];
-        cr(MUL_VEC_MAT, 0, a, b + 0x24, 0, 0, &[tmp.as_mut_ptr() as u32]);
-        let px = (f32::from_bits(tmp[0]) as f64 + fx(a as usize + 0x24)) as f32;
-        let py = (fx(a as usize + 0x28) + f32::from_bits(tmp[1]) as f64) as f32;
-        let pz = (fx(a as usize + 0x2C) + f32::from_bits(tmp[2]) as f64) as f32;
-        let mut rot = [0u32; 12];
-        cr(MAT_MUL, rot.as_mut_ptr() as u32, a, 0, 0, 0, &[b]);
-        let o = out as usize;
-        for (i, v) in rot[..9].iter().enumerate() {
-            wd(o + i * 4, q(*v));
+        // the original's locals: `tmp` at E - 0x30 and the rotation buffer at E - 0x24 (E = its entry ESP);
+        // the framed thunk keeps that memory free, so a callee fills the same addresses it does there
+        let tp = frame - 0x30;
+        let mut g = R7 { eax: tp, ecx: a, edx: b.wrapping_add(0x24), ebx: b, esi: out, edi: a, ebp };
+        call_all(tgt(MUL_VEC_MAT), &mut g, &[tp], false);
+        let e = g.eax as usize;
+        let ad = g.edi as usize;
+        let px = xadd(fx(e), fx(ad + 0x24)) as f32;
+        let py = xadd(fx(ad + 0x28), fx(e + 4)) as f32;
+        let pz = xadd(fx(ad + 0x2C), fx(e + 8)) as f32;
+        let rp = frame - 0x24;
+        let mut g2 = R7 { eax: rp, ecx: g.edi, edx: g.edx, ebx: g.ebx, esi: g.esi, edi: g.edi, ebp: g.ebp };
+        call_all(tgt(MAT_MUL), &mut g2, &[g.ebx], false);
+        let e2 = g2.eax as usize;
+        let o = g2.esi as usize;
+        for i in 0..9usize {
+            wd(o + i * 4, q(rd(e2 + i * 4)));
         }
         wf(o + 0x24, px);
         wf(o + 0x28, py);
         wf(o + 0x2C, pz);
+        (g2.ecx, g2.edx, g2.esi)
     }
 }
 
 extern "C" fn xform_entry(r: &mut Pushad, args: *const u32) {
     let b = unsafe { *args };
-    let (a, out) = (r.edi, r.esi);
+    let frame = args as u32 - 4;
+    let (a, out, ebp) = (r.edi, r.esi, r.ebp);
+    let (mut ec, mut ed) = (r.ecx, r.edx);
     let res = unsafe {
         shadowed(XFORM, r, &[b], &[(out as usize, 48)], M_EAX, || {
-            xform(a, b, out);
-            Res { eax: out, ..Res::default() }
+            let (c, d, e) = xform(a, b, out, ebp, frame);
+            ec = c;
+            ed = d;
+            Res { eax: e, ..Res::default() }
         })
     };
     r.eax = res.eax;
+    r.ecx = ec;
+    r.edx = ed;
 }
-hot_thunk!(xform_thunk, xform_entry, "ret 4");
+/// `hot_thunk` with the original's 0x40-byte frame (return address at E, locals below it) reserved first.
+#[unsafe(naked)]
+extern "C" fn xform_thunk() {
+    std::arch::naked_asm!(
+        "sub esp, 64",
+        "pushad",
+        "sub esp, 128",
+        "movups xmmword ptr [esp], xmm0",
+        "movups xmmword ptr [esp + 16], xmm1",
+        "movups xmmword ptr [esp + 32], xmm2",
+        "movups xmmword ptr [esp + 48], xmm3",
+        "movups xmmword ptr [esp + 64], xmm4",
+        "movups xmmword ptr [esp + 80], xmm5",
+        "movups xmmword ptr [esp + 96], xmm6",
+        "movups xmmword ptr [esp + 112], xmm7",
+        "lea eax, [esp + 128]",
+        "lea ecx, [esp + 228]",
+        "push ecx",
+        "push eax",
+        "call {f}",
+        "add esp, 8",
+        "movups xmm0, xmmword ptr [esp]",
+        "movups xmm1, xmmword ptr [esp + 16]",
+        "movups xmm2, xmmword ptr [esp + 32]",
+        "movups xmm3, xmmword ptr [esp + 48]",
+        "movups xmm4, xmmword ptr [esp + 64]",
+        "movups xmm5, xmmword ptr [esp + 80]",
+        "movups xmm6, xmmword ptr [esp + 96]",
+        "movups xmm7, xmmword ptr [esp + 112]",
+        "add esp, 128",
+        "popad",
+        "add esp, 64",
+        "ret 4",
+        f = sym xform_entry,
+    )
+}
 
 // --- 0x501850 nav_tri_bounds_xz ---------------------------------------------------------------------
 // ECX = &out_min (x, z), EDX = &out_max (x, z), stack (&tri) -> three vertex pointers (x at +0, z at
 // +8); plain ret. min: start at v0, then v1, v2 each replace the current value unless `cur < new`
 // (the original's `test ah, 0x41; jne` takes the new vertex when new <= cur or unordered).
 // max: replace unless `new < cur` (`test ah, 5; jp` takes new when new >= cur or unordered).
+// Leftovers: EAX = the caller's upper word with the status word of the last compare (`fcomp st(1)` of
+// the last z, one value left on the x87 stack) and the sticky IE / DE bits; the scratch stores of the
+// original land in its own argument slot (final value = the chosen max z).
 
 #[inline(always)]
 fn lt(a: u32, b: u32) -> bool {
     f32::from_bits(a) < f32::from_bits(b)
 }
 
-unsafe fn tri_bounds(min: usize, max: usize, tri: usize) {
+/// Returns (the argument slot's final dword, the status word).
+unsafe fn tri_bounds(min: usize, max: usize, tri: usize) -> (u32, u32) {
     unsafe {
         let v0 = rd(tri) as usize;
         let v1 = rd(tri + 4) as usize;
         let v2 = rd(tri + 8) as usize;
+        let mut fxs = Fx::default();
+        for v in [v0, v1, v2] {
+            for o in [0usize, 8] {
+                let bits = rd(v + o);
+                fxs.ld(bits);
+                if f32::from_bits(bits).is_nan() {
+                    fxs.flags |= 1;
+                }
+            }
+        }
         wd(min, q(rd(v0)));
         wd(min + 4, q(rd(v0 + 8)));
         for v in [v1, v2] {
@@ -711,43 +825,55 @@ unsafe fn tri_bounds(min: usize, max: usize, tri: usize) {
         }
         wd(max, q(rd(v0)));
         wd(max + 4, q(rd(v0 + 8)));
+        let mut last = (0u32, 0u32, 0u32);
         for v in [v1, v2] {
             let cur = q(rd(max));
             let new = q(rd(v));
             wd(max, if lt(new, cur) { cur } else { new });
             let cur = q(rd(max + 4));
             let new = q(rd(v + 8));
-            wd(max + 4, if lt(new, cur) { cur } else { new });
+            let ch = if lt(new, cur) { cur } else { new };
+            wd(max + 4, ch);
+            last = (new, cur, ch);
         }
+        let cc = fxs.cmp(f32::from_bits(last.0) as f64, f32::from_bits(last.1) as f64);
+        (last.2, fxs.sw(1, cc))
     }
 }
 
 extern "C" fn tri_entry(r: &mut Pushad, args: *const u32) {
     let tri = unsafe { *args } as usize;
     let (min, max) = (r.ecx as usize, r.edx as usize);
+    let mut out = (0u32, 0u32);
     unsafe {
         shadowed(TRI, r, &[tri as u32], &[(min, 8), (max, 8)], 0, || {
-            tri_bounds(min, max, tri);
+            out = tri_bounds(min, max, tri);
             Res::default()
         });
+        *(args as *mut u32) = out.0;
     }
+    r.eax = (r.eax & 0xFFFF_0000) | out.1;
 }
 hot_thunk!(tri_thunk, tri_entry, "ret");
 
 // --- 0xD098B0 world_mesh_record_set_lod_list --------------------------------------------------------
 // ECX = count, EDX = &record, ESI = &list (u32s), stack (byte flag, f32 value), ret 8.
 // Copies list[0..count) to record+0x338.., count at +0x334, f32 at +0x330, byte at +0x349, 0xFF at
-// +0x348. EAX on exit = the loop counter with AL replaced by the flag.
+// +0x348. EAX on exit = the loop counter with AL replaced by the flag. ECX = the copy pointer
+// (record + 0x338 + 4 * copied) when the loop ran, else unchanged.
 
-unsafe fn lod_list(count: i32, rec: usize, list: usize, flag: u32, val: u32) -> u32 {
+unsafe fn lod_list(count: i32, rec: usize, list: usize, flag: u32, val: u32, ecx0: u32) -> (u32, u32) {
     unsafe {
         wd(rec + 0x334, count as u32);
         let mut i = 0usize;
+        let mut ecx = ecx0;
         if count > 0 {
+            ecx = (rec + 0x338) as u32;
             loop {
                 let v = std::ptr::read_volatile((list + i * 4) as *const u32);
-                std::ptr::write_volatile((rec + 0x338 + i * 4) as *mut u32, v);
+                std::ptr::write_volatile(ecx as usize as *mut u32, v);
                 i += 1;
+                ecx = ecx.wrapping_add(4);
                 if (i as i32) >= (std::ptr::read_volatile((rec + 0x334) as *const u32) as i32) {
                     break;
                 }
@@ -756,7 +882,7 @@ unsafe fn lod_list(count: i32, rec: usize, list: usize, flag: u32, val: u32) -> 
         wd(rec + 0x330, q(val));
         wb(rec + 0x349, flag as u8);
         wb(rec + 0x348, 0xFF);
-        ((i as u32) & !0xFF) | (flag & 0xFF)
+        (((i as u32) & !0xFF) | (flag & 0xFF), ecx)
     }
 }
 
@@ -765,10 +891,17 @@ extern "C" fn lod_entry(r: &mut Pushad, args: *const u32) {
     let (count, rec, list) = (r.ecx as i32, r.edx as usize, r.esi as usize);
     let len = if count > 0 { (8 + 4 * count as usize).max(0x1A) } else { 0x1A };
     let len = len.min(4096);
+    let ecx0 = r.ecx;
+    let mut ecx = ecx0;
     let res = unsafe {
-        shadowed(LOD, r, &[flag, val], &[(rec + 0x330, len)], M_EAX, || Res { eax: lod_list(count, rec, list, flag, val), ..Res::default() })
+        shadowed(LOD, r, &[flag, val], &[(rec + 0x330, len)], M_EAX, || {
+            let (e, c) = lod_list(count, rec, list, flag, val, ecx0);
+            ecx = c;
+            Res { eax: e, ..Res::default() }
+        })
     };
     r.eax = res.eax;
+    r.ecx = ecx;
 }
 hot_thunk!(lod_thunk, lod_entry, "ret 8");
 
@@ -778,63 +911,104 @@ hot_thunk!(lod_thunk, lod_entry, "ret 8");
 // 12 bytes each. AL = 1 unless some dist >= 0 (ordered: `fcomp; test ah, 1; je`, so a NaN dist counts
 // as behind); EAX is 0 / 1.
 // dist = f32(f32((y*ny + x*nx) + z*nz) + d), the sums in 53-bit.
+// Leftovers: the scratch stores of the original (`fstp [esp+0x10]`) land on its saved ECX, so ECX ends
+// as the last dist's bits once any point was tested; EDX ends as the inner counter (the failing point's
+// index, the point count after a full plane, 0 when the plane had no points).
 
-unsafe fn occl(occ: usize, shape: usize) -> u32 {
+unsafe fn occl(occ: usize, shape: usize, ecx0: u32, edx0: u32) -> (u32, u32, u32) {
     unsafe {
         let entry = shape_table().wrapping_add(rd(shape).wrapping_shl(7) as usize);
         let planes = rd(occ) as i32;
         if planes <= 0 {
-            return 1;
+            return (1, ecx0, edx0);
         }
         let pts = rd(entry.wrapping_add(4)) as i32;
-        if pts <= 0 {
-            return 1;
-        }
-        for p in 0..planes as usize {
+        let mut ecx = ecx0;
+        let mut edx = 0u32;
+        // the original really walks every plane (a huge count hangs it too): keep the loop, with its counter
+        // in memory so it costs at least what the original's does
+        let mut counter = 0usize;
+        let cp = &mut counter as *mut usize;
+        loop {
+            let p = std::ptr::read_volatile(cp);
+            if (p as i32) >= planes {
+                break;
+            }
+            std::ptr::write_volatile(cp, p + 1);
+            edx = 0;
+            if pts <= 0 {
+                continue;
+            }
             let pl = occ + 0x10 + 0x10 * p;
             let (nx, ny, nz, d) = (fx(pl), fx(pl + 4), fx(pl + 8), fx(pl + 12));
             for i in 0..pts as usize {
                 let pt = shape + 4 + 12 * i;
-                let s = ((fx(pt + 4) * ny + fx(pt) * nx) + nz * fx(pt + 8)) as f32;
-                let dist = (s as f64 + d) as f32;
+                let s = xadd(xadd(xmul(fx(pt + 4), ny), xmul(fx(pt), nx)), xmul(nz, fx(pt + 8))) as f32;
+                let dist = xadd(s as f64, d) as f32;
+                ecx = dist.to_bits();
                 if dist >= 0.0 {
-                    return 0;
+                    return (0, ecx, i as u32);
                 }
+                edx = i as u32 + 1;
             }
         }
-        1
+        (1, ecx, edx)
     }
 }
 
 extern "C" fn occl_entry(r: &mut Pushad, args: *const u32) {
     let shape = unsafe { *args } as usize;
     let occ = r.ecx as usize;
-    let res = unsafe { shadowed(OCCL, r, &[shape as u32], &[], M_EAX, || Res { eax: occl(occ, shape), ..Res::default() }) };
+    let (ecx0, edx0) = (r.ecx, r.edx);
+    let (mut ec, mut ed) = (ecx0, edx0);
+    let res = unsafe {
+        shadowed(OCCL, r, &[shape as u32], &[], M_EAX, || {
+            let (e, c, d) = occl(occ, shape, ecx0, edx0);
+            ec = c;
+            ed = d;
+            Res { eax: e, ..Res::default() }
+        })
+    };
     r.eax = res.eax;
+    r.ecx = ec;
+    r.edx = ed;
 }
 hot_thunk!(occl_thunk, occl_entry, "ret");
 
 // --- 0xBDE060 vec3_normalize_in_place_ret_len -------------------------------------------------------
 // ESI = &v. v *= 1/len (len = f32 sqrt via 0x40EA20 of f32((x*x + y*y) + z*z)), XMM0 = len, no zero
-// guard. x, y, z are read before any write.
+// guard. x, y, z are read before any write. EAX / ECX / EDX end as the sqrt callee leaves them.
 
-unsafe fn normalize(v: usize) -> u32 {
+unsafe fn normalize(v: usize, rc: &Pushad) -> (u32, R7) {
     unsafe {
         let (x, y, z) = (fx(v), fx(v + 4), fx(v + 8));
-        let sumsq = ((x * x + y * y) + z * z) as f32;
-        let len = call_st0(SQRTF, 0, 0, 0, 0, 0, &[sumsq.to_bits()]) as f32;
-        let inv = (1.0f64 / len as f64) as f32 as f64;
-        wf(v, (x * inv) as f32);
-        wf(v + 4, (y * inv) as f32);
-        wf(v + 8, (z * inv) as f32);
-        len.to_bits()
+        let sumsq = xadd(xadd(xmul(x, x), xmul(y, y)), xmul(z, z)) as f32;
+        let mut g = R7 { eax: rc.eax, ecx: rc.ecx, edx: rc.edx, ebx: rc.ebx, esi: rc.esi, edi: rc.edi, ebp: rc.ebp };
+        let st = call_all(tgt(SQRTF), &mut g, &[sumsq.to_bits()], true);
+        let len = st as f32;
+        let inv = xdiv(1.0, len as f64) as f32 as f64;
+        wf(v, xmul(x, inv) as f32);
+        wf(v + 4, xmul(y, inv) as f32);
+        wf(v + 8, xmul(z, inv) as f32);
+        (len.to_bits(), g)
     }
 }
 
 extern "C" fn norm_entry(r: &mut Pushad, _args: *const u32) {
     let v = r.esi as usize;
-    let res = unsafe { shadowed(NORM, r, &[], &[(v, 12)], M_XMM0, || Res { xmm0: normalize(v), ..Res::default() }) };
+    let rc = *r;
+    let mut g = R7::default();
+    let res = unsafe {
+        shadowed(NORM, r, &[], &[(v, 12)], M_XMM0, || {
+            let (b, g2) = normalize(v, &rc);
+            g = g2;
+            Res { xmm0: b, ..Res::default() }
+        })
+    };
     r.esp = res.xmm0; // the thunk loads XMM0 from here
+    r.eax = g.eax;
+    r.ecx = g.ecx;
+    r.edx = g.edx;
 }
 hot_thunk_x0!(norm_thunk, norm_entry, "ret");
 
@@ -845,85 +1019,142 @@ hot_thunk_x0!(norm_thunk, norm_entry, "ret");
 // t = f32(f32(dx*dpx + dy*dpy + dz*dpz) / dd) clamped (t <= 0 or NaN -> +0, t >= 1 -> 1.0), closest =
 // f32(S0 + f32(d*t)), then the squared distance from the stored closest to P (re-read after the
 // write, as the original does).
+// Leftovers: the argument slot ends as dd (degenerate) or the result bits; normal path: with an `out`
+// pointer EAX = closest.y bits and EDX = closest.z bits (the original copies through them), XMM0 =
+// 0.0 when t <= 0 / NaN else 1.0 (the `movss xmm0, [1.0]` runs before the compare); degenerate: the
+// tail callee's registers, the caller's stack words handed on above the return address.
 
-unsafe fn seg_dist(s1: usize, s0: usize, p: usize, out: usize) -> u32 {
+struct SegRes {
+    has: bool,
+    st0: u32,
+    eax: u32,
+    ecx: u32,
+    edx: u32,
+    slot: u32,
+    xmm0: Option<u32>,
+}
+
+unsafe fn seg_dist(s1: usize, s0: usize, p: usize, out: usize, r: &Pushad, tail: &[u32; 8]) -> SegRes {
     unsafe {
         let (s0x, s0y, s0z) = (fx(s0), fx(s0 + 4), fx(s0 + 8));
-        let dpx = (fx(p) - s0x) as f32 as f64;
-        let dpy = (fx(p + 4) - s0y) as f32 as f64;
-        let dpz = (fx(p + 8) - s0z) as f32 as f64;
-        let dx = (fx(s1) - s0x) as f32 as f64;
-        let dy = (fx(s1 + 4) - s0y) as f32 as f64;
-        let dz = (fx(s1 + 8) - s0z) as f32 as f64;
-        let dd = ((dx * dx + dy * dy) + dz * dz) as f32 as f64;
+        let dpx = xsub(fx(p), s0x) as f32 as f64;
+        let dpy = xsub(fx(p + 4), s0y) as f32 as f64;
+        let dpz = xsub(fx(p + 8), s0z) as f32 as f64;
+        let dx = xsub(fx(s1), s0x) as f32 as f64;
+        let dy = xsub(fx(s1 + 4), s0y) as f32 as f64;
+        let dz = xsub(fx(s1 + 8), s0z) as f32 as f64;
+        let ddf = xadd(xadd(xmul(dx, dx), xmul(dy, dy)), xmul(dz, dz)) as f32;
+        let dd = ddf as f64;
         if seg_threshold() > dd {
             if out != 0 {
                 wd(out, rd(s0));
                 wd(out + 4, rd(s0 + 4));
                 wd(out + 8, rd(s0 + 8));
             }
-            return (call_st0(VEC3_DIST_SQ, s0 as u32, p as u32, 0, 0, 0, &[]) as f32).to_bits();
+            let mut args = *tail;
+            args[0] = ddf.to_bits();
+            let mut g = R7 { eax: s0 as u32, ecx: p as u32, edx: s0 as u32, ebx: r.ebx, esi: out as u32, edi: r.edi, ebp: r.ebp };
+            let (st, has) = call_all2(tgt(VEC3_DIST_SQ), &mut g, &args, true);
+            return SegRes { has, st0: (st as f32).to_bits(), eax: g.eax, ecx: g.ecx, edx: g.edx, slot: ddf.to_bits(), xmm0: None };
         }
-        let num = ((dx * dpx + dy * dpy) + dz * dpz) as f32 as f64;
-        let t = (num / dd) as f32;
-        let t = if !(t > 0.0) {
+        let num = xadd(xadd(xmul(dx, dpx), xmul(dy, dpy)), xmul(dz, dpz)) as f32 as f64;
+        let t = xdiv(num, dd) as f32;
+        let tc = if !(t > 0.0) {
             0.0f32
         } else if 1.0f32 <= t {
             1.0f32
         } else {
             t
         } as f64;
-        let cx = (s0x + (dx * t) as f32 as f64) as f32;
-        let cy = ((dy * t) as f32 as f64 + fx(s0 + 4)) as f32;
-        let cz = (fx(s0 + 8) + (dz * t) as f32 as f64) as f32;
+        let xmm0 = if t > 0.0 { 1.0f32.to_bits() } else { 0 };
+        let cx = xadd(s0x, xmul(dx, tc) as f32 as f64) as f32;
+        let cy = xadd(xmul(dy, tc) as f32 as f64, fx(s0 + 4)) as f32;
+        let cz = xadd(fx(s0 + 8), xmul(dz, tc) as f32 as f64) as f32;
+        let (mut eax, mut edx) = (r.eax, r.edx);
         if out != 0 {
             wf(out, cx);
             wf(out + 4, cy);
             wf(out + 8, cz);
+            eax = cy.to_bits();
+            edx = cz.to_bits();
         }
-        let ex = (cx as f64 - fx(p)) as f32 as f64;
-        let ey = (cy as f64 - fx(p + 4)) as f32 as f64;
-        let ez = (cz as f64 - fx(p + 8)) as f32 as f64;
-        (((ex * ex + ey * ey) + ez * ez) as f32).to_bits()
+        let ex = xsub(cx as f64, fx(p)) as f32 as f64;
+        let ey = xsub(cy as f64, fx(p + 4)) as f32 as f64;
+        let ez = xsub(cz as f64, fx(p + 8)) as f32 as f64;
+        let res = xadd(xadd(xmul(ex, ex), xmul(ey, ey)), xmul(ez, ez)) as f32;
+        SegRes { has: true, st0: res.to_bits(), eax, ecx: p as u32, edx, slot: res.to_bits(), xmm0: Some(xmm0) }
     }
 }
 
-extern "C" fn segd_entry(r: &mut Pushad, args: *const u32) -> f32 {
+extern "C" fn segd_entry(r: &mut Pushad, args: *const u32) {
     let p = unsafe { *args } as usize;
+    let tail = unsafe { [*args, *args.add(1), *args.add(2), *args.add(3), *args.add(4), *args.add(5), *args.add(6), *args.add(7)] };
     let (s1, s0, out) = (r.eax as usize, r.edx as usize, r.esi as usize);
+    let rc = *r;
     let rg = [(out, 12usize)];
-    let res = unsafe { shadowed(SEGD, r, &[p as u32], &rg[..(out != 0) as usize], M_ST0, || Res { st0: seg_dist(s1, s0, p, out), ..Res::default() }) };
-    f32::from_bits(res.st0)
+    let mut sr = SegRes { has: true, st0: 0, eax: 0, ecx: 0, edx: 0, slot: 0, xmm0: None };
+    unsafe {
+        shadowed(SEGD, r, &[p as u32], &rg[..(out != 0) as usize], M_ST0, || {
+            sr = seg_dist(s1, s0, p, out, &rc, &tail);
+            Res { st0: sr.st0, ..Res::default() }
+        });
+        *(args as *mut u32) = sr.slot;
+        // the dword below the pushad block holds ST0's bits and the one below it the "push it" flag;
+        // XMM0 is saved 136 bytes below the block (movss from memory: upper lanes zero)
+        let blk = r as *mut Pushad as *mut u32;
+        *blk.sub(2) = sr.st0;
+        *blk.sub(1) = sr.has as u32;
+        if let Some(x) = sr.xmm0 {
+            let xs = blk.sub(34);
+            *xs = x;
+            *xs.add(1) = 0;
+            *xs.add(2) = 0;
+            *xs.add(3) = 0;
+        }
+    }
+    r.eax = sr.eax;
+    r.ecx = sr.ecx;
+    r.edx = sr.edx;
 }
-hot_thunk!(segd_thunk, segd_entry, "ret");
+hot_thunk_fp!(segd_thunk, segd_entry, "ret");
 
 // --- 0xBE9830 aabb_contains_point -------------------------------------------------------------------
 // ECX = &min, ESI = &max, EDX = &point, plain ret; EAX = 1 inside, else 0. x and y: outside when
 // min > p or p > max (both ordered, `ja`); z: outside when min > p (`ja`) or NOT (max >= p) (`jb`
 // after the swapped compare, so an unordered z also fails).
+// ECX ends as the last coordinate the original stored into its saved-ECX slot (x always, y when x
+// passed, z when y passed), quieted.
 
-unsafe fn aabb(min: usize, max: usize, p: usize) -> u32 {
+unsafe fn aabb(min: usize, max: usize, p: usize) -> (u32, u32) {
     unsafe {
         let pt = |o: usize| f32::from_bits(q(rd(p + o)));
         let f = |a: usize| f32::from_bits(rd(a));
         let (px, py, pz) = (pt(0), pt(4), pt(8));
         if f(min) > px || px > f(max) {
-            return 0;
+            return (0, px.to_bits());
         }
         if f(min + 4) > py || py > f(max + 4) {
-            return 0;
+            return (0, py.to_bits());
         }
         if f(min + 8) > pz || !(f(max + 8) >= pz) {
-            return 0;
+            return (0, pz.to_bits());
         }
-        1
+        (1, pz.to_bits())
     }
 }
 
 extern "C" fn aabb_entry(r: &mut Pushad, _args: *const u32) {
     let (min, max, p) = (r.ecx as usize, r.esi as usize, r.edx as usize);
-    let res = unsafe { shadowed(AABB, r, &[], &[], M_EAX, || Res { eax: aabb(min, max, p), ..Res::default() }) };
+    let mut ec = r.ecx;
+    let res = unsafe {
+        shadowed(AABB, r, &[], &[], M_EAX, || {
+            let (e, c) = aabb(min, max, p);
+            ec = c;
+            Res { eax: e, ..Res::default() }
+        })
+    };
     r.eax = res.eax;
+    r.ecx = ec;
 }
 hot_thunk!(aabb_thunk, aabb_entry, "ret");
 
@@ -935,11 +1166,11 @@ hot_thunk!(aabb_thunk, aabb_entry, "ret");
 unsafe fn mat_vec(m: usize, v: usize) {
     unsafe {
         let (x, y, z) = (fx(v), fx(v + 4), fx(v + 8));
-        let r1 = ((fx(m) * x + fx(m + 4) * y) + fx(m + 8) * z) as f32;
+        let r1 = xadd(xadd(xmul(fx(m), x), xmul(fx(m + 4), y)), xmul(fx(m + 8), z)) as f32;
         wf(v, r1);
-        let r2 = ((fx(m + 12) * x + fx(m + 16) * y) + fx(m + 20) * z) as f32;
+        let r2 = xadd(xadd(xmul(fx(m + 12), x), xmul(fx(m + 16), y)), xmul(fx(m + 20), z)) as f32;
         wf(v + 4, r2);
-        let r3 = ((fx(m + 24) * x + fx(m + 28) * y) + fx(m + 32) * z) as f32;
+        let r3 = xadd(xadd(xmul(fx(m + 24), x), xmul(fx(m + 28), y)), xmul(fx(m + 32), z)) as f32;
         wf(v + 8, r3);
     }
 }
@@ -958,63 +1189,100 @@ hot_thunk!(matv_thunk, matv_entry, "ret");
 // --- 0xBD5C30 lower_bound_key64_rec16 ---------------------------------------------------------------
 // ECX = first, EAX = last (16-byte records), stack (&key {lo, hi}), plain ret; EAX = the first record
 // not below the key (high dword compared first, then low, both unsigned).
+// Leftovers: ECX = the last midpoint record (or -1 - half after a "below" step), EDX = the compared
+// dword with DL replaced by the `setb`; both unchanged when the range is empty.
 
-unsafe fn lower_bound(first: u32, last: u32, key: usize) -> u32 {
+unsafe fn lower_bound(first: u32, last: u32, key: usize, ecx0: u32, edx0: u32) -> (u32, u32, u32) {
     unsafe {
         let mut first = first;
         let mut n = (last.wrapping_sub(first) as i32) >> 4;
         if n <= 0 {
-            return first;
+            return (first, ecx0, edx0);
         }
         let hi = rd(key + 4);
+        let (mut ecx, mut edx) = (ecx0, edx0);
         while n > 0 {
             let half = n >> 1;
             let mid = first.wrapping_add((half as u32) << 4);
             let mh = rd(mid as usize + 4);
-            let less = if mh != hi { mh < hi } else { rd(mid as usize) < rd(key) };
+            ecx = mid;
+            edx = mh;
+            let less = if mh != hi {
+                mh < hi
+            } else {
+                edx = rd(mid as usize);
+                edx < rd(key)
+            };
+            edx = (edx & !0xFF) | less as u32;
             if less {
                 first = mid.wrapping_add(16);
-                n -= half + 1;
+                ecx = 0xFFFF_FFFFu32.wrapping_sub(half as u32);
+                n = n.wrapping_add(ecx as i32);
             } else {
                 n = half;
             }
         }
-        first
+        (first, ecx, edx)
     }
 }
 
 extern "C" fn lowb_entry(r: &mut Pushad, args: *const u32) {
     let key = unsafe { *args };
     let (first, last) = (r.ecx, r.eax);
-    let res = unsafe { shadowed(LOWB, r, &[key], &[], M_EAX, || Res { eax: lower_bound(first, last, key as usize), ..Res::default() }) };
+    let (ecx0, edx0) = (r.ecx, r.edx);
+    let (mut ec, mut ed) = (ecx0, edx0);
+    let res = unsafe {
+        shadowed(LOWB, r, &[key], &[], M_EAX, || {
+            let (e, c, d) = lower_bound(first, last, key as usize, ecx0, edx0);
+            ec = c;
+            ed = d;
+            Res { eax: e, ..Res::default() }
+        })
+    };
     r.eax = res.eax;
+    r.ecx = ec;
+    r.edx = ed;
 }
 hot_thunk!(lowb_thunk, lowb_entry, "ret");
 
 // --- 0x4B7650 view_distance_sq_scaled ---------------------------------------------------------------
 // EAX = &p, ESI = &q, plain ret; ST0 = f32(sum * 0.5925...), sum = f32 of the squared f32 differences
 // accumulated x, y, z (each step stored f32). When the byte at 0x25273B6 is set the original first
-// calls 0xD22790 (thread state, result unused) after reading p.
+// calls 0xD22790 (thread state, result unused) after reading p; EAX / ECX / EDX / ESI then are what
+// that callee leaves.
 
-unsafe fn view_dist(p: usize, qv: usize) -> u32 {
+unsafe fn view_dist(p: usize, rc: &Pushad) -> (u32, R7) {
     unsafe {
         let (px, py, pz) = (fx(p), fx(p + 4), fx(p + 8));
+        let mut g = R7 { eax: rc.eax, ecx: rc.ecx, edx: rc.edx, ebx: rc.ebx, esi: rc.esi, edi: rc.edi, ebp: rc.ebp };
         if rb(view_flag()) != 0 {
-            cr(THREAD_STATE, 0, 0, 0, 0, 0, &[]);
+            call_all(tgt(THREAD_STATE), &mut g, &[], false);
         }
-        let dx = (px - fx(qv)) as f32 as f64;
-        let s = (dx * dx) as f32;
-        let dy = (py - fx(qv + 4)) as f32 as f64;
-        let s = (dy * dy + s as f64) as f32;
-        let dz = (pz - fx(qv + 8)) as f32 as f64;
-        let s = (dz * dz + s as f64) as f32;
-        ((s as f64 * view_scale()) as f32).to_bits()
+        let qv = g.esi as usize;
+        let dx = xsub(px, fx(qv)) as f32 as f64;
+        let s = xmul(dx, dx) as f32;
+        let dy = xsub(py, fx(qv + 4)) as f32 as f64;
+        let s = xadd(xmul(dy, dy), s as f64) as f32;
+        let dz = xsub(pz, fx(qv + 8)) as f32 as f64;
+        let s = xadd(xmul(dz, dz), s as f64) as f32;
+        ((xmul(s as f64, view_scale()) as f32).to_bits(), g)
     }
 }
 
 extern "C" fn vdist_entry(r: &mut Pushad, _args: *const u32) -> f32 {
-    let (p, qv) = (r.eax as usize, r.esi as usize);
-    let res = unsafe { shadowed(VDIST, r, &[], &[], M_ST0, || Res { st0: view_dist(p, qv), ..Res::default() }) };
+    let p = r.eax as usize;
+    let rc = *r;
+    let mut g = R7 { eax: rc.eax, ecx: rc.ecx, edx: rc.edx, ebx: rc.ebx, esi: rc.esi, edi: rc.edi, ebp: rc.ebp };
+    let res = unsafe {
+        shadowed(VDIST, r, &[], &[], M_ST0, || {
+            let (b, g2) = view_dist(p, &rc);
+            g = g2;
+            Res { st0: b, ..Res::default() }
+        })
+    };
+    r.eax = g.eax;
+    r.ecx = g.ecx;
+    r.edx = g.edx;
     f32::from_bits(res.st0)
 }
 hot_thunk!(vdist_thunk, vdist_entry, "ret");

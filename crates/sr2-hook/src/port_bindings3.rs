@@ -135,6 +135,16 @@ pub(crate) static MODEL_ECX: AtomicU32 = AtomicU32::new(0);
 pub(crate) static MODEL_EDX: AtomicU32 = AtomicU32::new(0);
 pub(crate) static ENTRY_ECX: AtomicU32 = AtomicU32::new(0);
 pub(crate) static ENTRY_EDX: AtomicU32 = AtomicU32::new(0);
+/// EBX / ESI / EDI / EBP on entry. The originals leave them alone unless they use them as locals,
+/// so callees that read them see these values.
+pub(crate) static ENTRY_EBX: AtomicU32 = AtomicU32::new(0);
+pub(crate) static ENTRY_ESI: AtomicU32 = AtomicU32::new(0);
+pub(crate) static ENTRY_EDI: AtomicU32 = AtomicU32::new(0);
+pub(crate) static ENTRY_EBP: AtomicU32 = AtomicU32::new(0);
+/// The EBX the original holds right now (`set_ebx` when the original loads it itself).
+pub(crate) static MODEL_EBX: AtomicU32 = AtomicU32::new(0);
+/// "Leave this register as the model has it" for `call_regs` arguments.
+pub(crate) const M: u32 = 0xDEAD_C0DE;
 /// Address of the original's first stack argument (L): the return address is at `ARGP - 4`.
 pub(crate) static ARGP: AtomicU32 = AtomicU32::new(0);
 
@@ -149,6 +159,25 @@ pub(crate) fn set_ecx(v: u32) {
 pub(crate) fn set_edx(v: u32) {
     MODEL_EDX.store(v, Ordering::Relaxed);
 }
+pub(crate) fn set_ebx(v: u32) {
+    MODEL_EBX.store(v, Ordering::Relaxed);
+}
+/// The ECX / EDX / EBX / ESI / EDI the original holds at this point of the binding.
+pub(crate) fn mecx() -> u32 {
+    MODEL_ECX.load(Ordering::Relaxed)
+}
+pub(crate) fn medx() -> u32 {
+    MODEL_EDX.load(Ordering::Relaxed)
+}
+pub(crate) fn entry_ebx() -> u32 {
+    ENTRY_EBX.load(Ordering::Relaxed)
+}
+pub(crate) fn entry_esi() -> u32 {
+    ENTRY_ESI.load(Ordering::Relaxed)
+}
+pub(crate) fn entry_edi() -> u32 {
+    ENTRY_EDI.load(Ordering::Relaxed)
+}
 /// The original's ESP on entry (pointing at the return address). A local the original keeps at
 /// `[esp + k]` once it has moved ESP by `d` bytes below the entry value lives at
 /// `entry_esp() - d + k`. The thunk reserves 256 bytes below the entry ESP for those, so the
@@ -162,17 +191,22 @@ pub(crate) fn arg0_addr() -> u32 {
     ARGP.load(Ordering::Relaxed)
 }
 
-pub(crate) fn enter(ecx: u32, edx: u32, argp: u32) -> [u32; 5] {
+pub(crate) fn enter(ecx: u32, edx: u32, argp: u32, ebx: u32, esi: u32, edi: u32, ebp: u32) -> [u32; 10] {
     [
         ENTRY_ECX.swap(ecx, Ordering::Relaxed),
         ENTRY_EDX.swap(edx, Ordering::Relaxed),
         MODEL_ECX.swap(ecx, Ordering::Relaxed),
         MODEL_EDX.swap(edx, Ordering::Relaxed),
         ARGP.swap(argp, Ordering::Relaxed),
+        ENTRY_EBX.swap(ebx, Ordering::Relaxed),
+        ENTRY_ESI.swap(esi, Ordering::Relaxed),
+        ENTRY_EDI.swap(edi, Ordering::Relaxed),
+        ENTRY_EBP.swap(ebp, Ordering::Relaxed),
+        MODEL_EBX.swap(ebx, Ordering::Relaxed),
     ]
 }
 
-pub(crate) unsafe fn leave(saved: [u32; 5], out: *mut u32) {
+pub(crate) unsafe fn leave(saved: [u32; 10], out: *mut u32) {
     unsafe {
         *out = MODEL_ECX.load(Ordering::Relaxed);
         *out.add(1) = MODEL_EDX.load(Ordering::Relaxed);
@@ -182,6 +216,11 @@ pub(crate) unsafe fn leave(saved: [u32; 5], out: *mut u32) {
     MODEL_ECX.store(saved[2], Ordering::Relaxed);
     MODEL_EDX.store(saved[3], Ordering::Relaxed);
     ARGP.store(saved[4], Ordering::Relaxed);
+    ENTRY_EBX.store(saved[5], Ordering::Relaxed);
+    ENTRY_ESI.store(saved[6], Ordering::Relaxed);
+    ENTRY_EDI.store(saved[7], Ordering::Relaxed);
+    ENTRY_EBP.store(saved[8], Ordering::Relaxed);
+    MODEL_EBX.store(saved[9], Ordering::Relaxed);
 }
 
 /// `script_find_object_by_name(ECX = name, EAX = &found)` with the found byte at `slot` (an
@@ -192,7 +231,7 @@ pub(crate) unsafe fn find_with_byte(slot: u32, name: u32, clear: bool) -> (u32, 
         if clear {
             wb(slot as usize, 0);
         }
-        let obj = call_regs(0x00A5_2BB0, slot, name, 0, 0, 0, &[]);
+        let obj = call_regs(0x00A5_2BB0, slot, name, M, M, M, &[]);
         (obj, rb(slot as usize))
     }
 }
@@ -208,11 +247,22 @@ pub(crate) unsafe fn flag_slot(flag: bool) -> u32 {
 
 /// Like portlib's `call_regs`, and the callee's ECX / EDX go into the register model.
 pub(crate) unsafe fn call_regs(f: usize, eax: u32, ecx: u32, edx: u32, esi: u32, edi: u32, args: &[u32]) -> u32 {
-    let block: [u32; 8] = [f as u32, ecx, edx, esi, edi, args.as_ptr() as u32, args.len() as u32, eax];
+    unsafe { call_b(f, eax, ecx, edx, M, esi, edi, args) }
+}
+
+/// `call_regs` with EBX too (`M` = the model's EBX, the entry value unless `set_ebx` changed it).
+pub(crate) unsafe fn call_b(f: usize, eax: u32, ecx: u32, edx: u32, ebx: u32, esi: u32, edi: u32, args: &[u32]) -> u32 {
+    let ebx = if ebx == M { MODEL_EBX.load(Ordering::Relaxed) } else { ebx };
+    let ecx = if ecx == M { MODEL_ECX.load(Ordering::Relaxed) } else { ecx };
+    let edx = if edx == M { MODEL_EDX.load(Ordering::Relaxed) } else { edx };
+    let esi = if esi == M { ENTRY_ESI.load(Ordering::Relaxed) } else { esi };
+    let edi = if edi == M { ENTRY_EDI.load(Ordering::Relaxed) } else { edi };
+    let block: [u32; 9] = [f as u32, ecx, edx, esi, edi, args.as_ptr() as u32, args.len() as u32, eax, ebx];
     let r: u32;
     let (ec, ed): (u32, u32);
     unsafe {
         std::arch::asm!(
+            "push dword ptr [eax]",
             "push ebx", "push esi", "push edi", "push ebp",
             "mov ebp, esp",
             "mov ebx, eax",
@@ -227,9 +277,11 @@ pub(crate) unsafe fn call_regs(f: usize, eax: u32, ecx: u32, edx: u32, esi: u32,
             "3:",
             "mov ecx, [ebx + 4]", "mov edx, [ebx + 8]", "mov esi, [ebx + 12]", "mov edi, [ebx + 16]",
             "mov eax, [ebx + 28]",
-            "call dword ptr [ebx]",
+            "mov ebx, [ebx + 32]",
+            "call dword ptr [ebp + 16]",
             "mov esp, ebp",
             "pop ebp", "pop edi", "pop esi", "pop ebx",
+            "add esp, 4",
             inout("eax") block.as_ptr() => r, lateout("ecx") ec, lateout("edx") ed,
             clobber_abi("C"),
         );
@@ -239,6 +291,42 @@ pub(crate) unsafe fn call_regs(f: usize, eax: u32, ecx: u32, edx: u32, esi: u32,
     r
 }
 
+/// `call_regs` for a callee that returns on ST0 (EDI = `edi`); also records the callee's ECX / EDX.
+pub(crate) unsafe fn call_st0(f: usize, eax: u32, ecx: u32, edx: u32, ebx: u32, esi: u32, edi: u32) -> f64 {
+    let ebx = if ebx == M { MODEL_EBX.load(Ordering::Relaxed) } else { ebx };
+    let ecx = if ecx == M { MODEL_ECX.load(Ordering::Relaxed) } else { ecx };
+    let edx = if edx == M { MODEL_EDX.load(Ordering::Relaxed) } else { edx };
+    let esi = if esi == M { ENTRY_ESI.load(Ordering::Relaxed) } else { esi };
+    let edi = if edi == M { ENTRY_EDI.load(Ordering::Relaxed) } else { edi };
+    let out: f64;
+    let mut block: [u32; 11] = [f as u32, ecx, edx, esi, edi, 0, 0, eax, ebx, 0, 0];
+    let (ec, ed): (u32, u32);
+    unsafe {
+        std::arch::asm!(
+            "push dword ptr [eax]",
+            "push ebx", "push esi", "push edi", "push ebp",
+            "mov ebp, esp",
+            "mov ebx, eax",
+            "push ebx",
+            "mov ecx, [ebx + 4]", "mov edx, [ebx + 8]", "mov esi, [ebx + 12]", "mov edi, [ebx + 16]",
+            "mov eax, [ebx + 28]",
+            "mov ebx, [ebx + 32]",
+            "call dword ptr [ebp + 16]",
+            "mov eax, [esp]",
+            "fstp qword ptr [eax + 36]",
+            "mov esp, ebp",
+            "pop ebp", "pop edi", "pop esi", "pop ebx",
+            "add esp, 4",
+            inout("eax") block.as_mut_ptr() => _, lateout("ecx") ec, lateout("edx") ed,
+            clobber_abi("C"),
+        );
+        out = std::ptr::read_unaligned(block.as_ptr().add(9) as *const f64);
+    }
+    MODEL_ECX.store(ec, Ordering::Relaxed);
+    MODEL_EDX.store(ed, Ordering::Relaxed);
+    out
+}
+
 /// Defines the naked entry `$name` (the game's convention: cdecl `(L)`, XMM0-7 kept, the
 /// register model's ECX / EDX out) around `$name::run`, which evaluates `$e` with `$l` = L.
 macro_rules! binding_thunk {
@@ -246,8 +334,8 @@ macro_rules! binding_thunk {
         #[allow(non_snake_case)]
         mod $name {
             use super::*;
-            pub extern "C" fn run(l: u32, ecx: u32, edx: u32, out: *mut u32, argp: u32) -> i32 {
-                let saved = crate::port_bindings3::enter(ecx, edx, argp);
+            pub extern "C" fn run(l: u32, ecx: u32, edx: u32, out: *mut u32, argp: u32, ebx: u32, esi: u32, edi: u32, ebp: u32) -> i32 {
+                let saved = crate::port_bindings3::enter(ecx, edx, argp, ebx, esi, edi, ebp);
                 let r: i32 = {
                     let $l = l;
                     $e
@@ -273,15 +361,19 @@ macro_rules! binding_thunk {
                 "movups [esp + 112], xmm7",
                 "push 0",
                 "push 0",
-                "lea eax, [esp + 404]",
+                "push ebp",
+                "push edi",
+                "push esi",
+                "push ebx",
+                "lea eax, [esp + 420]",
                 "push eax",
-                "lea eax, [esp + 4]",
+                "lea eax, [esp + 20]",
                 "push eax",
-                "push dword ptr [esp + 144]",
-                "push dword ptr [esp + 152]",
-                "push dword ptr [esp + 420]",
+                "push dword ptr [esp + 160]",
+                "push dword ptr [esp + 168]",
+                "push dword ptr [esp + 436]",
                 "call {f}",
-                "add esp, 20",
+                "add esp, 36",
                 "mov ecx, [esp]",
                 "mov edx, [esp + 4]",
                 "movups xmm0, [esp + 8]",
@@ -312,7 +404,7 @@ unsafe fn nargs(l: u32) -> i32 {
 }
 
 unsafe fn tostring(l: u32, i: i32) -> u32 {
-    unsafe { call_regs(LUA_TOSTRING, i as u32, l, 0, 0, 0, &[]) }
+    unsafe { call_regs(LUA_TOSTRING, i as u32, l, M, M, M, &[]) }
 }
 
 /// The slot of index `i` as the bindings compute it inline: positive indexes are base-relative
@@ -323,7 +415,7 @@ unsafe fn slot(l: u32, i: i32) -> u32 {
             let a = rd(l as usize + 0xC).wrapping_add((i as u32 - 1) * 16);
             if a < top(l) { a } else { 0 }
         } else {
-            call_regs(LUAA_INDEX, i as u32, l, 0, 0, 0, &[])
+            call_regs(LUAA_INDEX, i as u32, l, M, M, M, &[])
         }
     }
 }
@@ -380,6 +472,7 @@ unsafe fn truth(p: u32) -> bool {
         if p == 0 {
             return false;
         }
+        set_ecx(rd(p as usize)); // `mov ecx, [eax]` (the type tag) before the compares
         match rd(p as usize) {
             0 => false,
             1 => rd(p as usize + 8) != 0,
@@ -413,12 +506,24 @@ unsafe fn push(l: u32, tt: u32, v: impl FnOnce(usize)) {
         let t = top(l) as usize;
         wd(t, tt);
         v(t + 8);
-        wd(l as usize + 8, t as u32 + 16);
+        // `add dword [L + 8], 0x10`: a read-modify-write, as in the original.
+        wd(l as usize + 8, rd(l as usize + 8).wrapping_add(16));
     }
 }
 
 unsafe fn push_bool(l: u32, b: bool) {
     unsafe { push(l, 1, |p| wd(p, b as u32)) };
+}
+
+/// `push_bool` in the order door_open's original writes: the payload, then the tag, then
+/// `add [L + 8], 0x10` as a read-modify-write (a world where the stack slot aliases L + 8 sees it).
+unsafe fn push_bool_payload_first(l: u32, b: bool) {
+    unsafe {
+        let t = top(l) as usize;
+        wd(t + 8, b as u32);
+        wd(t, 1);
+        wd(l as usize + 8, rd(l as usize + 8).wrapping_add(16));
+    }
 }
 
 unsafe fn push_number(l: u32, x: f64) {
@@ -432,32 +537,32 @@ unsafe fn rf64(p: usize) -> f64 {
 // --- Shared lookups ----------------------------------------------------------------------
 
 unsafe fn vcall(obj: u32, slot: usize) -> u32 {
-    unsafe { call_regs(vslot(obj, slot), 0, obj, 0, 0, 0, &[]) }
+    unsafe { call_regs(vslot(obj, slot), 0, obj, M, M, M, &[]) }
 }
 
 /// `script_find_object_by_name(ECX = name, EAX = 0)`: a human by name (0 for a NULL name).
 unsafe fn find_human(name: u32) -> u32 {
-    unsafe { call_regs(SCRIPT_FIND_OBJECT_BY_NAME, 0, name, 0, 0, 0, &[]) }
+    unsafe { call_regs(SCRIPT_FIND_OBJECT_BY_NAME, 0, name, M, M, M, &[]) }
 }
 
 unsafe fn follower_index(name: u32) -> i32 {
-    unsafe { call_regs(SCRIPT_FOLLOWER_INDEX, name, 0, 0, 0, 0, &[]) as i32 }
+    unsafe { call_regs(SCRIPT_FOLLOWER_INDEX, name, M, M, M, M, &[]) as i32 }
 }
 
 unsafe fn follower_get(idx: i32) -> u32 {
-    unsafe { call_regs(SCRIPT_FOLLOWER_GET, 0, 0, 0, 0, 0, &[idx as u32]) }
+    unsafe { call_regs(SCRIPT_FOLLOWER_GET, 0, M, M, M, M, &[idx as u32]) }
 }
 
 unsafe fn object_find(name: u32) -> u32 {
-    unsafe { call_regs(SCRIPT_OBJECT_FIND, name, 0, 0, 0, 0, &[]) }
+    unsafe { call_regs(SCRIPT_OBJECT_FIND, name, M, M, M, M, &[]) }
 }
 
 unsafe fn vehicle_find(name: u32) -> u32 {
-    unsafe { call_regs(SCRIPT_VEHICLE_FIND, name, 0, 0, 0, 0, &[]) }
+    unsafe { call_regs(SCRIPT_VEHICLE_FIND, name, M, M, M, M, &[]) }
 }
 
 unsafe fn door_find(name: u32) -> u32 {
-    unsafe { call_regs(SCRIPT_DOOR_FIND_BY_NAME, name, 0, 0, 0, 0, &[]) }
+    unsafe { call_regs(SCRIPT_DOOR_FIND_BY_NAME, name, M, M, M, M, &[]) }
 }
 
 /// The "human chain": by name, then a follower (always asked, any index), then a script object's
@@ -509,7 +614,7 @@ unsafe fn cb_set(f: usize, ecx: u32, ty: u32, name: u32) {
     // The original stores the type in its own argument slot and passes that address.
     unsafe {
         wd(arg0_addr() as usize, ty);
-        call_regs(f, arg0_addr(), ecx, 0, 0, 0, &[name]);
+        call_regs(f, arg0_addr(), ecx, M, M, M, &[name]);
     }
 }
 
@@ -520,7 +625,7 @@ unsafe fn opt_int_at(f: usize, l: u32, left: i32, left_addr: u32, def_addr: u32)
     unsafe {
         wd(left_addr as usize, left as u32);
         wd(def_addr as usize, 3);
-        call_regs(f, 0, 0, 0, 0, l, &[left_addr, def_addr])
+        call_regs(f, 0, M, M, M, l, &[left_addr, def_addr])
     }
 }
 
@@ -533,6 +638,7 @@ pub(crate) fn aligned_base() -> u32 {
 /// The game's `_ftol2_sse` on a float (cvttsd2si: out of range gives 0x80000000).
 unsafe fn ftol2_sse(x: f32) -> u32 {
     let r: u32;
+    let (ec, ed): (u32, u32);
     unsafe {
         std::arch::asm!(
             "fld dword ptr [{p}]",
@@ -540,9 +646,13 @@ unsafe fn ftol2_sse(x: f32) -> u32 {
             p = in(reg) &x as *const f32,
             f = in(reg) FTOL2_SSE,
             out("eax") r,
+            lateout("ecx") ec,
+            lateout("edx") ed,
             clobber_abi("C"),
         );
     }
+    set_ecx(ec);
+    set_edx(ed);
     r
 }
 
@@ -613,7 +723,7 @@ unsafe fn shadowed(i: usize, l: u32, rust: unsafe fn(u32) -> i32, restore: &[usi
         for (k, &a) in restore.iter().enumerate() {
             wd(a, saved[k]);
         }
-        let r2 = call_regs(orig, 0, 0, 0, 0, 0, &[l]) as i32;
+        let r2 = call_regs(orig, 0, M, M, M, M, &[l]) as i32;
         let t2 = top(l);
         let s2 = snapshot(l, t0, t2);
         if r1 != r2 || t1 != t2 || s1 != s2 {
@@ -674,6 +784,7 @@ unsafe fn on_take_damage_impl(l: u32) -> i32 {
     unsafe {
         let n = nargs(l).min(2);
         let cb = tostring(l, -n);
+        set_ebx(cb); // EBX = the first argument
         let name = tostring(l, 1 - n);
         let h = find_human(name);
         if h != 0 {
@@ -710,19 +821,24 @@ unsafe fn set_max_hit_points_impl(l: u32) -> i32 {
         let name = tostring(l, -n);
         let value = int_arg(l, 1 - n);
         let full = flag_at(l, n - 2, false);
+        set_ebx((entry_ebx() & !0xFF) | full as u32); // `setne bl`
         let h = human_chain(name, true, false);
         if h != 0 {
             let hp = h as usize;
             let max = rd(hp + 0x1120) as i32;
             let ratio: f64 = if max > 0 { rf(hp + 0x1124) as f64 / max as f64 } else { 0.0 };
-            let mut v = value;
-            call_regs(0x0096_9ED0, 0, h, 0, 0, 0, &[&mut v as *mut u32 as u32]);
-            let mut f: f32 = if full {
+            // The original's local at `[esp + 0x1c]` (frame base - 4) carries both values.
+            let slot_addr = aligned_base() - 4;
+            wd(slot_addr as usize, value);
+            call_regs(0x0096_9ED0, 0, h, M, M, M, &[slot_addr]);
+            let f: f32 = if full {
                 (rd(hp + 0x1120) as i32 as f64) as f32
             } else {
                 ((ratio as f32 as f64) * (value as i32 as f64)) as f32
             };
-            call_regs(0x0096_9C90, 0, h, 0, 0, 0, &[&mut f as *mut f32 as u32]);
+            wf(slot_addr as usize, f);
+            // The non-full path loads `lea edx, [esp + 0x1c]` before the call.
+            call_regs(0x0096_9C90, 0, h, if full { M } else { slot_addr }, M, M, &[slot_addr]);
             return 0;
         }
         let v = vehicle_find(name);
@@ -731,10 +847,10 @@ unsafe fn set_max_hit_points_impl(l: u32) -> i32 {
             if veh == 0 {
                 return 0;
             }
-            call_regs(0x00AB_B960, 0, veh, 0, 0, 0, &[value]);
+            call_regs(0x00AB_B960, 0, veh, M, M, M, &[value]);
             if full {
                 let veh = vcall(v, 13);
-                call_regs(0x00AB_B6B0, 0, veh, 0, 0, 0, &[value]);
+                call_regs(0x00AB_B6B0, 0, veh, M, M, M, &[value]);
             }
             return 0;
         }
@@ -756,6 +872,7 @@ unsafe fn set_ignore_ai_flag_impl(l: u32) -> i32 {
         let n = nargs(l).min(2);
         let name = tostring(l, -n);
         let flag = flag_at(l, n - 1, true);
+        set_ebx((entry_ebx() & !0xFF) | flag as u32); // `setne bl`
         if name == 0 {
             return 0;
         }
@@ -767,24 +884,29 @@ unsafe fn set_ignore_ai_flag_impl(l: u32) -> i32 {
             return 0;
         }
         let hp = h as usize;
-        if ((rb(hp + 0x103) >> 3) & 1) == flag as u8 {
+        let bit = (rb(hp + 0x103) >> 3) & 1;
+        set_ecx((mecx() & !0xFF) | bit as u32); // `mov cl, [esi + 0x103]; shr cl, 3; and cl, 1`
+        if bit == flag as u8 {
             return 0;
         }
+        // ESI = the human, EDI = L (the original's registers).
         if flag {
-            call_regs(0x0044_1D20, 0, 0, 0, 0, 0, &[h + 0xF8, 1]);
-            if call_regs(0x009B_9350, 0, 0, 0, 0, 0, &[h]) as u8 != 0 {
+            call_regs(0x0044_1D20, h, M, h + 0xF8, h, l, &[h + 0xF8, 1]);
+            let r9350 = call_regs(0x009B_9350, 0, M, M, h, l, &[h]);
+            if r9350 as u8 != 0 {
                 return 0;
             }
-            if call_regs(HUMAN_IN_VEHICLE, 0, 0, 0, h, 0, &[]) as u8 != 0 {
-                call_regs(0x0045_6070, 0, h, 0, 0, 0, &[]);
+            // The next call still sees the previous callee's EAX.
+            if call_regs(HUMAN_IN_VEHICLE, r9350, M, M, h, 0, &[]) as u8 != 0 {
+                call_regs(0x0045_6070, 0, h, M, h, 0, &[]);
                 return 0;
             }
             if rb(hp + 0x149) == 0 || rb(hp + 0x148) == 1 {
                 return 0;
             }
-            call_regs(0x0044_7CD0, 0, 0, 0, 0, 0, &[h, 0, 0]);
+            call_regs(0x0044_7CD0, 0, M, M, h, 0, &[h, 0, 0]);
         } else {
-            call_regs(0x0044_1D20, 0, 0, 0, 0, 0, &[h + 0xF8, 0]);
+            call_regs(0x0044_1D20, h, M, M, h + 0xF8, l, &[h + 0xF8, 0]);
         }
     }
     0
@@ -800,7 +922,8 @@ unsafe fn effect_stop_impl(l: u32) -> i32 {
         let handle = int_arg(l, -n);
         let b = aligned_base();
         let flags = opt_int_at(0x00A5_3EB0, l, n - 1, b - 4, b - 8);
-        call_regs(0x0050_DDB0, 0, 0, 0, handle, 0, &[1, flags, 0, b - 4, b - 8]);
+        set_ebx((n - 1) as u32); // EBX = the clamped count, less one
+        call_regs(0x0050_DDB0, 0, M, M, handle, l, &[1, flags, 0, b - 4, b - 8]);
     }
     0
 }
@@ -808,37 +931,13 @@ counted!(effect_stop, I_EFFECT_STOP, effect_stop_impl);
 
 // --- 45 get_max_hit_points -------------------------------------------------------------------
 
-/// 0xA27A80 inline: human +0x1120 (signed), vehicle +0x8C24 (unsigned), mover +0x130 -> +0x6C ->
-/// +0x34 (unsigned), else 0.
-unsafe fn script_max_hit_points(name: u32) -> f64 {
-    unsafe {
-        let h = human_chain(name, false, true);
-        if h != 0 {
-            return rd(h as usize + 0x1120) as i32 as f64;
-        }
-        let v = vehicle_find(name);
-        if v != 0 {
-            let veh = vcall(v, 13);
-            if veh != 0 {
-                return rd(veh as usize + 0x8C24) as f64;
-            }
-        }
-        let m = door_find(name);
-        if m == 0 || vcall(m, 11) as u8 == 0 {
-            return 0.0;
-        }
-        let mv = vcall(m, 13);
-        let a = rd(mv as usize + 0x130);
-        let b = rd(a as usize + 0x6C);
-        rd(b as usize + 0x34) as f64
-    }
-}
-
+/// `get_max_hit_points(name)`: the original calls 0xA27A80 (EDI = name, result on ST0) and pushes it.
 unsafe fn get_max_hit_points_impl(l: u32) -> i32 {
     unsafe {
         let n = nargs(l).min(1);
         let name = tostring(l, -n);
-        push_number(l, script_max_hit_points(name));
+        let v = call_st0(0x00A2_7A80, 0, M, M, M, M, name);
+        push_number(l, v);
     }
     1
 }
@@ -851,13 +950,13 @@ unsafe fn hud_timer_stop_impl(l: u32) -> i32 {
     unsafe {
         let n = nargs(l).min(1);
         let i = int_arg(l, -n);
-        call_regs(0x0078_DD40, 0, 0, 0, 0, 0, &[0x029E_3F18u32.wrapping_add(i << 6), 5, i]);
+        call_regs(0x0078_DD40, 0, M, M, M, M, &[0x029E_3F18u32.wrapping_add(i << 6), 5, i]);
         let ctx = rd(0x0252_8C14);
         let slot_addr = CALLBACK_HANDLES.wrapping_add((i as usize) << 2);
         if ctx != 0 && (rb(0x0252_8B56) == 0 || rb(0x0252_8B2B) != 0) && rb(ctx as usize + 0x3F8) != 0 {
             let handle = rd(slot_addr);
             if handle != u32::MAX {
-                call_regs(0x00A2_6420, handle, 0, 0, 0, 0, &[]);
+                call_regs(0x00A2_6420, handle, M, M, M, M, &[]);
             }
         }
         wd(slot_addr, u32::MAX);
@@ -871,6 +970,9 @@ counted!(hud_timer_stop, I_HUD_TIMER_STOP, hud_timer_stop_impl);
 /// `audio_get_audio_id(name or id, [category = "foley"])` -> a u16 (0xFFFF when not found).
 unsafe fn audio_get_audio_id_impl(l: u32) -> i32 {
     unsafe {
+        // `mov ecx, [esi + 8]; mov edx, [esi + 0xC]` (top, base) before anything else.
+        set_ecx(top(l));
+        set_edx(rd(l as usize + 0xC));
         let n = nargs(l).min(2);
         let ty: u32 = if n <= 0 {
             0
@@ -883,13 +985,15 @@ unsafe fn audio_get_audio_id_impl(l: u32) -> i32 {
             let name = tostring(l, -n);
             let m = n - 1;
             let cat_name = if m <= 0 || is_nil(slot(l, -m)) { FOLEY } else { tostring(l, -m) };
-            let cat = call_regs(0x007E_CCA0, 0, 0, 0, 0, cat_name, &[]);
+            let cat = call_regs(0x007E_CCA0, 0, M, M, M, cat_name, &[]);
             if name != 0 {
-                result = call_regs(0x0046_5AB0, 0, name, 0, 0, 0, &[cat]) & 0xFFFF;
+                result = call_regs(0x0046_5AB0, 0, name, M, M, M, &[cat]) & 0xFFFF;
+                set_edx(result); // movzx edx, ax
             }
         } else if ty == 3 {
             result = int_arg(l, -n) & 0xFFFF;
         }
+        set_ecx(result); // movzx ecx, word [esp + 0xc]
         push_number(l, result as f64);
     }
     1
@@ -901,12 +1005,13 @@ shadow_checked!(audio_get_audio_id, I_AUDIO_GET_AUDIO_ID, audio_get_audio_id_imp
 /// `notoriety_set(team, level)` -> net_send_notor_pkt_2(team id, f32 level).
 unsafe fn notoriety_set_impl(l: u32) -> i32 {
     unsafe {
+        set_ebx(l); // EBX = L
         let n = nargs(l).min(2);
         let team = tostring(l, -n);
         let level = number_arg(l, 1 - n) as f32;
         wd(arg0_addr() as usize, level.to_bits()); // `fstp dword [esp+0x14]`: the arg slot
-        let id = call_regs(0x0055_F5E0, 0, 0, 0, 0, team, &[]);
-        call_regs(0x0055_F870, 0, 0, 0, 0, 0, &[id, level.to_bits()]);
+        let id = call_regs(0x0055_F5E0, 0, M, M, M, team, &[]);
+        call_regs(0x0055_F870, 0, M, M, M, team, &[id, level.to_bits()]);
     }
     0
 }
@@ -940,7 +1045,7 @@ unsafe fn mission_end_success_impl(l: u32) -> i32 {
                             push_number(l, (idx + 1) as f64);
                             let key = top(l) - 16;
                             let tslot = slot(l, -1 - c);
-                            let r = call_regs(LUAV_GETTABLE, 0, 0, 0, 0, 0, &[l, tslot, key, 0]) as usize;
+                            let r = call_regs(LUAV_GETTABLE, 0, M, M, M, M, &[l, tslot, key, 0]) as usize;
                             wd(key as usize, rd(r));
                             wd(key as usize + 8, rd(r + 8));
                             wd(key as usize + 12, rd(r + 12));
@@ -960,22 +1065,22 @@ unsafe fn mission_end_success_impl(l: u32) -> i32 {
             if navs[k] != 0 {
                 let mut h = 0u32;
                 let ph = &mut h as *mut u32 as u32;
-                call_regs(STRING_CRC32, ph, 0, 0, 0, 0, &[navs[k]]);
-                let nav = call_regs(NAVPOINT_FIND, ph, 0, 0, 0, 0, &[]);
+                call_regs(STRING_CRC32, ph, M, M, M, M, &[navs[k]]);
+                let nav = call_regs(NAVPOINT_FIND, ph, M, M, M, M, &[]);
                 if nav != 0 {
                     hashes[k] = rd(nav as usize + 0xC);
                 }
             }
         }
         let mut mh = 0u32;
-        call_regs(STRING_HASH_LOWER, 0, mission, 0, 0, 0, &[&mut mh as *mut u32 as u32]);
+        call_regs(STRING_HASH_LOWER, 0, mission, M, M, M, &[&mut mh as *mut u32 as u32]);
         let cur = rd(0x027B_3C60);
         if cur == 0 || rd(cur as usize) != mh {
             return 0;
         }
         if rb(0x0140_BF8E) != 0 && rd(cur as usize + 0x3C) == 1 {
             let obj = rd(cur as usize + 0x90);
-            if call_regs(vslot(obj, 1), 0, obj, 0, 0, 0, &[]) == 0xE {
+            if call_regs(vslot(obj, 1), 0, obj, M, M, M, &[]) == 0xE {
                 call(0x0068_0130); // diversion_canceled_text_2
                 return 0;
             }
@@ -987,24 +1092,24 @@ unsafe fn mission_end_success_impl(l: u32) -> i32 {
         if (rd(0x00EA_AF48) as i32) >= 0 || (rd(0x00EA_AF44) as i32) >= 0 {
             return 0;
         }
-        if call_regs(0x0075_0500, 0, 0, 0, 0, 0, &[]) as u8 != 0 {
+        if call_regs(0x0075_0500, 0, M, M, M, M, &[]) as u8 != 0 {
             return 0;
         }
         wb(0x0252_7C86, 1);
-        call_regs(0x006A_13C0, 0, 0, 0, 0, 0, &[cur]);
+        call_regs(0x006A_13C0, 0, M, M, M, M, &[cur]);
         let player = rd(0x0217_03D4);
         let b = rb(player as usize + 0x1163);
         if b & 8 != 0 {
             wb(player as usize + 0x1163, b & 0xFB);
-            call_regs(0x009D_9FD0, 0, 0, 0, 0, 0, &[player]);
+            call_regs(0x009D_9FD0, 0, M, M, M, M, &[player]);
         }
         if rd(0x0252_7C90) != 0 {
-            call_regs(0x0075_4020, 0, 0, 0, 0x0252_7C90, 0, &[]);
+            call_regs(0x0075_4020, 0, M, M, 0x0252_7C90, M, &[]);
         }
         let m = rd(0x027B_3C60);
         let kind = rd(m as usize + 0x3C);
         if kind != 0 && kind != 3 {
-            call_regs(0x006A_2B40, 0, m, 0, 0, 0, &[1]);
+            call_regs(0x006A_2B40, 0, m, M, M, M, &[1]);
             return 0;
         }
         let mut t = (rd(GAME_TIME) as i32).wrapping_add(0x7D0);
@@ -1020,7 +1125,7 @@ unsafe fn mission_end_success_impl(l: u32) -> i32 {
             while rb(cutscene as usize + len) != 0 {
                 len += 1;
             }
-            let p = call_regs(SCRIPT_HEAP_ALLOC, len as u32 + 1, 0, 0, 0, 0, &[]);
+            let p = call_regs(SCRIPT_HEAP_ALLOC, len as u32 + 1, M, M, M, M, &[]);
             wd(0x027B_3C70, p);
             for k in 0..=len {
                 wb(p as usize + k, rb(cutscene as usize + k));
@@ -1038,7 +1143,7 @@ unsafe fn objective_text_clear_impl(l: u32) -> i32 {
     unsafe {
         let n = nargs(l).min(1);
         let i = int_arg(l, -n);
-        call_regs(0x0078_DD40, 0, 0, 0, 0, 0, &[0x029E_41F8u32.wrapping_add(i.wrapping_mul(0x12C)), 8, i]);
+        call_regs(0x0078_DD40, 0, M, M, M, M, &[0x029E_41F8u32.wrapping_add(i.wrapping_mul(0x12C)), 8, i]);
     }
     0
 }
@@ -1050,6 +1155,9 @@ counted!(objective_text_clear, I_OBJECTIVE_TEXT_CLEAR, objective_text_clear_impl
 /// or something without a string value) means the current document.
 unsafe fn vint_document_find_impl(l: u32) -> i32 {
     unsafe {
+        // `mov ecx, [esi + 8]; mov edx, [esi + 0xC]` (top, base) before anything else.
+        set_ecx(top(l));
+        set_edx(rd(l as usize + 0xC));
         let nn = nargs(l);
         let mut doc = 0u32;
         let mut current = true;
@@ -1057,8 +1165,10 @@ unsafe fn vint_document_find_impl(l: u32) -> i32 {
             let name = tostring(l, -1);
             if name != 0 {
                 current = false;
-                let h = call_regs(STRING_CRC32_LOWER, 0, name, 0, 0, 0, &[]);
+                let h = call_regs(STRING_CRC32_LOWER, name, name, M, M, M, &[]); // EAX is still the name
                 let head = rd(0x0252_A1AC);
+                set_edx(head);
+                set_ecx(head);
                 if head != 0 {
                     let mut c = head;
                     loop {
@@ -1067,6 +1177,7 @@ unsafe fn vint_document_find_impl(l: u32) -> i32 {
                             break;
                         }
                         c = rd(c as usize);
+                        set_ecx(c);
                         if c == head || c == 0 {
                             break;
                         }
@@ -1075,9 +1186,12 @@ unsafe fn vint_document_find_impl(l: u32) -> i32 {
             }
         }
         if current {
-            doc = call_regs(VINT_LUA_CURRENT_DOCUMENT, 0, 0, 0, 0, 0, &[]);
+            doc = call_regs(VINT_LUA_CURRENT_DOCUMENT, 0, M, M, M, M, &[]);
         }
         let v = if doc == 0 { 0.0 } else { rd(doc as usize + 0x4C) as f64 };
+        if doc != 0 {
+            set_ecx(rd(doc as usize + 0x4C)); // `mov ecx, [eax + 0x4C]`
+        }
         push_number(l, v);
     }
     1
@@ -1125,6 +1239,7 @@ shadow_checked!(rand_float, I_RAND_FLOAT, rand_float_impl, &[RNG_CURSOR]);
 unsafe fn inv_item_equip_impl(l: u32) -> i32 {
     unsafe {
         let mut c = nargs(l).min(3);
+        set_ebx(c as u32); // EBX is the running argument count throughout
         let weapon;
         if c <= 0 {
             weapon = 0;
@@ -1135,25 +1250,26 @@ unsafe fn inv_item_equip_impl(l: u32) -> i32 {
             weapon = tostring(l, -c);
             c -= 1;
         }
+        set_ebx(c as u32);
         let who = if c <= 0 || is_nil(slot(l, -c)) { PLAYER1 } else { tostring(l, -c) };
         if who == 0 {
             return 0;
         }
         // The found byte is the low byte of L's own argument slot, cleared first.
         let (obj, fb) = find_with_byte(arg0_addr(), who, true);
-        let h = if fb != 0 { obj } else { call_regs(SCRIPT_OBJECT_TO_HUMAN, obj, 0, 0, who, 0, &[]) };
+        let h = if fb != 0 { obj } else { call_regs(SCRIPT_OBJECT_TO_HUMAN, obj, M, M, who, M, &[]) };
         if h == 0 {
             return 0;
         }
         if weapon == 0 {
-            call_regs(0x0055_A930, 0, 0, 0, 0, 0, &[h + 0x10C4, 0, 1, 0]);
+            call_regs(0x0055_A930, 0, M, M, M, M, &[h + 0x10C4, 0, 1, 0]);
             return 0;
         }
-        let info = call_regs(0x00B7_16E0, 0, 0, 0, 0, 0, &[weapon]);
+        let info = call_regs(0x00B7_16E0, 0, M, M, M, M, &[weapon]);
         if info == 0 {
             return 0;
         }
-        call_regs(0x0055_A930, 0, 0, 0, 0, 0, &[h + 0x10C4, rd(info as usize + 0x3C), 1, 0]);
+        call_regs(0x0055_A930, 0, M, M, M, M, &[h + 0x10C4, rd(info as usize + 0x3C), 1, 0]);
     }
     0
 }
@@ -1167,13 +1283,17 @@ unsafe fn mission_set_checkpoint_impl(l: u32) -> i32 {
     unsafe {
         let n = nargs(l).min(2);
         let name = tostring(l, -n);
+        set_ebx(name); // EBX = the name
         let flag = flag_at(l, n - 1, false);
         wb(arg0_addr() as usize, flag as u8); // early flag store
-        call_regs(0x006A_7D90, 0, 0, 0, 0, 0, &[name, flag_slot(flag)]);
+        // EAX = `setne al` on the read paths, the leftover name when there is no flag argument.
+        let eax = if n - 1 <= 0 { name } else { flag as u32 };
+        let fs = flag_slot(flag);
+        call_regs(0x006A_7D90, eax, fs, M, M, M, &[name, fs]);
     }
     0
 }
-counted!(mission_set_checkpoint, I_MISSION_SET_CHECKPOINT, mission_set_checkpoint_impl);
+counted!(mission_set_checkpoint, I_MISSION_SET_CHECKPOINT, mission_set_checkpoint_impl, pop_ecx);
 
 // --- 55 on_trigger_exit ----------------------------------------------------------------------
 
@@ -1184,7 +1304,7 @@ unsafe fn on_trigger_exit_impl(l: u32) -> i32 {
         let n = nargs(l).min(2);
         let cb = tostring(l, -n);
         let name = tostring(l, 1 - n);
-        let t = call_regs(TRIGGER_FIND_BY_NAME, name, 0, 0, 0, 0, &[]);
+        let t = call_regs(TRIGGER_FIND_BY_NAME, name, M, M, M, M, &[]);
         if t == 0 {
             return 0;
         }
@@ -1225,18 +1345,18 @@ unsafe fn vehicle_chase_impl(l: u32) -> i32 {
         let d = flag_run(l, &mut c, false);
         let human = if target != 0 {
             let (obj, fb) = find_with_byte(arg0_addr(), target, true);
-            if fb != 0 { obj } else { call_regs(SCRIPT_OBJECT_TO_HUMAN, obj, 0, 0, target, 0, &[]) }
+            if fb != 0 { obj } else { call_regs(SCRIPT_OBJECT_TO_HUMAN, obj, M, M, target, M, &[]) }
         } else {
             0
         };
-        let v = call_regs(SCRIPT_VEHICLE_FROM_NAME, vehicle, 0, 0, 0, 0, &[]);
+        let v = call_regs(SCRIPT_VEHICLE_FROM_NAME, vehicle, M, M, M, M, &[]);
         if human == 0 || v == 0 {
             return 0;
         }
         let vp = v as usize;
         let handle = rd(human as usize + 0x44);
         if rd(rd(vp + 0x84E4) as usize + 0x9C) == 3 {
-            call_regs(0x00B3_98B0, 0, v, 0, 0, 0, &[handle]);
+            call_regs(0x00B3_98B0, 0, v, M, M, M, &[handle]);
         } else {
             // The order: +0 target handle, +4 byte, +8 dword, +0xC flags, +0x10 word.
             let mut order = [0u32; 5];
@@ -1245,7 +1365,7 @@ unsafe fn vehicle_chase_impl(l: u32) -> i32 {
             order[2] = !b as u32;
             order[3] = ((d as u32) << 7) | ((cc as u32) << 3) | a as u32 | 0x12;
             order[4] = 0;
-            call_regs(0x00B4_87A0, 0, 0, 0, 0, 0, &[v + 0x8554, order.as_mut_ptr() as u32]);
+            call_regs(0x00B4_87A0, 0, M, M, M, M, &[v + 0x8554, order.as_mut_ptr() as u32]);
         }
         let count = if rb(vp + 0x84D8) == 1 { rd(vp + 0x6CE8) as i32 } else { 8 };
         let mut i = 0i32;
@@ -1253,9 +1373,9 @@ unsafe fn vehicle_chase_impl(l: u32) -> i32 {
         while i < count {
             let lim = if rb(vp + 0x84D8) == 1 { rd(vp + 0x6CE8) as i32 } else { 8 };
             if i < lim {
-                let occ = call_regs(0x0096_0D60, rd(p as usize), 0, 0, 0, 0, &[]);
+                let occ = call_regs(0x0096_0D60, rd(p as usize), M, M, M, M, &[]);
                 if occ != 0 && rb(occ as usize + 0x3CC) == 2 {
-                    call_regs(0x0044_2720, 0, 0, 0, 0, 0, &[occ + 0xF8, 1]);
+                    call_regs(0x0044_2720, 0, M, M, M, M, &[occ + 0xF8, 1]);
                 }
             }
             i += 1;
@@ -1286,7 +1406,7 @@ unsafe fn peg_unload_impl(l: u32) -> i32 {
     unsafe {
         let name = peg_name(l);
         if name != 0 {
-            call_regs(0x0073_9B70, 0, name, 0, 0, 0, &[]);
+            call_regs(0x0073_9B70, 0, name, M, M, M, &[]);
         }
     }
     0
@@ -1297,7 +1417,7 @@ unsafe fn peg_load_impl(l: u32) -> i32 {
     unsafe {
         let name = peg_name(l);
         if name != 0 {
-            call_regs(0x0073_9930, 0, name, 0, 0, 0, &[0x75]);
+            call_regs(0x0073_9930, 0, name, M, M, M, &[0x75]);
         }
     }
     0
@@ -1311,9 +1431,10 @@ unsafe fn vehicle_speed_override_impl(l: u32) -> i32 {
     unsafe {
         let n = nargs(l).min(2);
         let name = tostring(l, -n);
+        set_ebx(name); // EBX = the first argument
         let mph = number_arg(l, 1 - n) as f32;
         wf(arg0_addr() as usize, mph);
-        let v = call_regs(SCRIPT_VEHICLE_FROM_NAME, name, 0, 0, 0, 0, &[]);
+        let v = call_regs(SCRIPT_VEHICLE_FROM_NAME, name, M, M, M, M, &[]);
         if v == 0 {
             return 0;
         }
@@ -1325,7 +1446,7 @@ unsafe fn vehicle_speed_override_impl(l: u32) -> i32 {
         wf(arg0_addr() as usize, s);
         wb(ai as usize + 0x16, rb(ai as usize + 0x16) & 0xEF);
         wf(ai as usize + 0x88, s);
-        call_regs(0x00B2_B8A0, 0, 0, 0, 0, ai, &[1]);
+        call_regs(0x00B2_B8A0, 0, M, M, M, ai, &[1]);
     }
     0
 }
@@ -1338,7 +1459,7 @@ unsafe fn player_controls(l: u32, disable: u32) {
         let n = nargs(l).min(1);
         let name = tostring(l, -n);
         let h = find_human(name);
-        call_regs(0x009E_0020, 0, h, 0, 0, 0, &[disable]);
+        call_regs(0x009E_0020, 0, h, M, M, M, &[disable]);
     }
 }
 
@@ -1383,31 +1504,31 @@ unsafe fn vint_datagroup_add_subscription_impl(l: u32) -> i32 {
             group_name = tostring(l, -n);
             n -= 1;
             if group_name != 0 {
-                let hash = call_regs(STRING_CRC32_LOWER, 0, group_name, 0, 0, 0, &[]);
-                group = call_regs(0x00B9_3D30, 0, 0, hash, 0, 0, &[]);
+                let hash = call_regs(STRING_CRC32_LOWER, 0, group_name, M, M, M, &[]);
+                group = call_regs(0x00B9_3D30, 0, M, hash, M, M, &[]);
             }
         } else {
             return 0;
         }
         let kind = tostring(l, -n);
         let func = tostring(l, 1 - n);
-        let doc = call_regs(VINT_LUA_CURRENT_DOCUMENT, 0, 0, 0, 0, 0, &[]);
+        let doc = call_regs(VINT_LUA_CURRENT_DOCUMENT, 0, M, M, M, M, &[]);
         if doc == 0 || kind == 0 || func == 0 {
             return 0;
         }
-        let kind_id = if call_regs(0x00C9_9030, 0, 0, 0, 0, 0, &[kind, 0x00E4_C8DC]) == 0 {
+        let kind_id = if call_regs(0x00C9_9030, 0, M, M, M, M, &[kind, 0x00E4_C8DC]) == 0 {
             3
-        } else if call_regs(0x00C9_9030, 0, 0, 0, 0, 0, &[kind, 0x00E4_C8E4]) == 0 {
+        } else if call_regs(0x00C9_9030, 0, M, M, M, M, &[kind, 0x00E4_C8E4]) == 0 {
             5
-        } else if call_regs(0x00C9_9030, 0, 0, 0, 0, 0, &[kind, 0x00E4_C8EC]) == 0 {
+        } else if call_regs(0x00C9_9030, 0, M, M, M, M, &[kind, 0x00E4_C8EC]) == 0 {
             4
         } else {
             return 0;
         };
-        let hash = call_regs(STRING_CRC32_LOWER, 0, func, 0, 0, 0, &[]);
-        let mut cb = call_regs(0x00BA_0950, hash, 0, hash, 0, 0, &[]);
+        let hash = call_regs(STRING_CRC32_LOWER, 0, func, M, M, M, &[]);
+        let mut cb = call_regs(0x00BA_0950, hash, M, hash, M, M, &[]);
         if cb == 0 {
-            cb = call_regs(0x00B8_DBB0, 0, 0, func, 0, 0, &[]);
+            cb = call_regs(0x00B8_DBB0, 0, M, func, M, M, &[]);
         } else {
             wd(cb as usize + 0x1C, rd(cb as usize + 0x1C).wrapping_add(1));
         }
@@ -1417,10 +1538,10 @@ unsafe fn vint_datagroup_add_subscription_impl(l: u32) -> i32 {
         let doc_handle = rd(doc as usize + 0x4C);
         let cbh = rd(cb as usize + 0x18);
         if group != 0 {
-            call_regs(0x00B9_3DD0, group, doc_handle, cbh, 0, 0, &[group, kind_id, doc_handle]);
+            call_regs(0x00B9_3DD0, group, doc_handle, cbh, M, M, &[group, kind_id, doc_handle]);
         } else if group_name != 0 {
-            let hash = call_regs(STRING_CRC32_LOWER, 0, group_name, 0, 0, 0, &[]);
-            call_regs(0x00B9_46E0, 0, 0, 0, 0, cbh, &[hash, kind_id, doc_handle]);
+            let hash = call_regs(STRING_CRC32_LOWER, 0, group_name, M, M, M, &[]);
+            call_regs(0x00B9_46E0, 0, M, M, M, cbh, &[hash, kind_id, doc_handle]);
         }
         let rc = rd(cb as usize + 0x1C);
         if rc == 1 {
@@ -1442,16 +1563,19 @@ unsafe fn set_unjackable_flag_impl(l: u32) -> i32 {
         let n = nargs(l).min(2);
         let name = tostring(l, -n);
         let flag = flag_at(l, n - 1, true);
+        set_ebx((entry_ebx() & !0xFF) | flag as u32); // `setne bl`
         wb(arg0_addr() as usize, flag as u8); // early flag store
         let v = vehicle_find(name);
         if v == 0 {
             return 0;
         }
         let vp = v as usize;
+        let bl = (((flag as u8) << 1) ^ rb(vp + 0x74)) & 2; // add bl, bl; xor bl, [+0x74]; and bl, 2
+        set_ebx((entry_ebx() & !0xFF) | bl as u32);
         wb(vp + 0x74, (rb(vp + 0x74) & !2) | ((flag as u8) << 1));
         if vcall(v, 11) as u8 != 0 {
             let veh = vcall(v, 13);
-            call_regs(0x00AB_A230, 0, 0, 0, 0, 0, &[veh, flag_slot(flag)]);
+            call_regs(0x00AB_A230, 0, M, M, M, M, &[veh, flag_slot(flag)]);
         }
     }
     0
@@ -1474,21 +1598,21 @@ const VINT_VALUE_PUSH_LUA: usize = 0x00B8_D8F0; // EAX = L, EDX = &value
 const VINT_DATAITEM_COPY_VALUES: usize = 0x00B9_4CD0; // EAX = out array, stdcall (record)
 
 unsafe fn value_free(p: u32) {
-    unsafe { call_regs(VINT_VALUE_FREE, p, 0, 0, 0, 0, &[]) };
+    unsafe { call_regs(VINT_VALUE_FREE, p, M, M, M, M, &[]) };
 }
 
 /// The temp allocator's `(size, align)` allocation, vtbl +0x1C.
 unsafe fn pool_alloc(size: u32) -> u32 {
     unsafe {
         let pool = rd(TEMP_POOL);
-        call_regs(vslot(pool, 7), 0, pool, 0, 0, 0, &[size, 0])
+        call_regs(vslot(pool, 7), 0, pool, M, M, M, &[size, 0])
     }
 }
 
 unsafe fn pool_release(mark: u32) {
     unsafe {
         let pool = rd(TEMP_POOL);
-        call_regs(vslot(pool, 13), 0, pool, 0, 0, 0, &[mark]);
+        call_regs(vslot(pool, 13), 0, pool, M, M, M, &[mark]);
     }
 }
 
@@ -1501,10 +1625,10 @@ unsafe fn vint_insert_values_in_string_impl(l: u32) -> i32 {
         let mut a = [0u32; 4];
         let pa = a.as_mut_ptr() as u32;
         let ph = hint.as_mut_ptr() as u32;
-        call_regs(VINT_VALUE_FROM_LUA, ph, 0, 0, 0, 0, &[pa, l, &mut n as *mut i32 as u32, 1]);
+        call_regs(VINT_VALUE_FROM_LUA, ph, M, M, M, M, &[pa, l, &mut n as *mut i32 as u32, 1]);
         value_free(ph);
 
-        let mut tn: i32 = if n > 0 { call_regs(LUA_TABLE_COUNT, n as u32, 0, 0, 0, 0, &[l]) as i32 } else { -1 };
+        let mut tn: i32 = if n > 0 { call_regs(LUA_TABLE_COUNT, n as u32, M, M, M, M, &[l]) as i32 } else { -1 };
         if tn > 0x10000 {
             tn = 0x10000;
         }
@@ -1524,7 +1648,7 @@ unsafe fn vint_insert_values_in_string_impl(l: u32) -> i32 {
                 &[pt, l, n as u32, &mut i as *mut u32 as u32],
             );
             let dst = values[i as usize].as_mut_ptr() as u32;
-            call_regs(VINT_VALUE_ASSIGN, 0, 0, 0, dst, src, &[]);
+            call_regs(VINT_VALUE_ASSIGN, 0, M, M, dst, src, &[]);
             value_free(pt);
             value_free(ph);
             hint[0] = 0;
@@ -1532,7 +1656,7 @@ unsafe fn vint_insert_values_in_string_impl(l: u32) -> i32 {
         }
 
         let pool = rd(TEMP_POOL);
-        let mark = call_regs(vslot(pool, 12), 0, pool, 0, 0, 0, &[]);
+        let mark = call_regs(vslot(pool, 12), 0, pool, M, M, M, &[]);
         let tag = a[0];
         let mut fmt = 0u32;
         if tag == 1 || tag == 2 {
@@ -1540,8 +1664,8 @@ unsafe fn vint_insert_values_in_string_impl(l: u32) -> i32 {
             if hook != 0 {
                 let f = rd(hook as usize + 4);
                 if f != 0 {
-                    let handle = call_regs(VINT_VALUE_TO_HANDLE, 0, pa, 0, 0, 0, &[]);
-                    fmt = call_regs(f as usize, 0, 0, 0, 0, 0, &[handle]);
+                    let handle = call_regs(VINT_VALUE_TO_HANDLE, 0, pa, M, M, M, &[]);
+                    fmt = call_regs(f as usize, 0, M, M, M, M, &[handle]);
                 }
             }
             if fmt == 0 {
@@ -1557,12 +1681,12 @@ unsafe fn vint_insert_values_in_string_impl(l: u32) -> i32 {
         let buf1 = pool_alloc(0x2000);
         let vp = values.as_mut_ptr() as u32;
         if fmt != 0 {
-            call_regs(VINT_INSERT_EXPAND, 0, 0, 0, 0, 0, &[buf1, fmt, 0x1000, vp, tn as u32]);
+            call_regs(VINT_INSERT_EXPAND, 0, M, M, M, M, &[buf1, fmt, 0x1000, vp, tn as u32]);
         } else {
             let buf2 = pool_alloc(0x800);
             let src = if tag == 4 { a[1] } else { 0 };
             let wide;
-            if call_regs(VINT_DECODE_WIDE, src, 0, buf2, 0, 0, &[0x400]) as u8 != 0 {
+            if call_regs(VINT_DECODE_WIDE, src, M, buf2, M, M, &[0x400]) as u8 != 0 {
                 wide = buf2;
             } else {
                 let hook = rd(LOCALISATION_HOOKS);
@@ -1571,7 +1695,7 @@ unsafe fn vint_insert_values_in_string_impl(l: u32) -> i32 {
                         return 0;
                     }
                     let f = rd(hook as usize);
-                    if f == 0 { 0 } else { call_regs(f as usize, 0, 0, 0, 0, 0, &[s]) }
+                    if f == 0 { 0 } else { call_regs(f as usize, 0, M, M, M, M, &[s]) }
                 };
                 if lookup(src) != 0 {
                     wide = lookup(src);
@@ -1588,11 +1712,11 @@ unsafe fn vint_insert_values_in_string_impl(l: u32) -> i32 {
                     wide = buf2;
                 }
             }
-            call_regs(VINT_INSERT_EXPAND, 0, 0, 0, 0, 0, &[buf1, wide, 0x1000, vp, tn as u32]);
+            call_regs(VINT_INSERT_EXPAND, 0, M, M, M, M, &[buf1, wide, 0x1000, vp, tn as u32]);
         }
         let buf3 = pool_alloc(0x2000);
-        call_regs(VINT_ENCODE_WIDE, buf3, buf1, 0, 0, 0, &[0x2000]);
-        call_regs(LUA_PUSHSTRING, 0, 0, 0, l, 0, &[buf3]);
+        call_regs(VINT_ENCODE_WIDE, buf3, buf1, M, M, M, &[0x2000]);
+        call_regs(LUA_PUSHSTRING, 0, M, M, l, M, &[buf3]);
         pool_release(mark);
         for v in values.iter_mut().rev() {
             value_free(v.as_mut_ptr() as u32);
@@ -1616,11 +1740,12 @@ unsafe fn door_open_impl(l: u32) -> i32 {
         wb(arg0_addr() as usize, flag as u8); // early flag store
         let d = door_find(name);
         if d == 0 {
-            push_bool(l, false);
+            push_bool_payload_first(l, false);
             return 1;
         }
-        let r = call_regs(0x00A5_C040, 0, d, 0, 0, 0, &[flag_slot(flag)]) as u8;
-        push_bool(l, r != 0);
+        let r = call_regs(0x00A5_C040, 0, d, M, M, M, &[flag_slot(flag)]) as u8;
+        set_edx((r != 0) as u32); // setne dl
+        push_bool_payload_first(l, r != 0);
     }
     1
 }
@@ -1632,13 +1757,14 @@ counted!(door_open, I_DOOR_OPEN, door_open_impl, pop_ecx);
 /// int (no null check on the vehicle); a mover the _ftol2_sse int.
 unsafe fn set_current_hit_points_impl(l: u32) -> i32 {
     unsafe {
+        set_ebx(l); // EBX = L
         let n = nargs(l).min(2);
         let name = tostring(l, -n);
         let hp = number_arg(l, 1 - n) as f32;
         wf(arg0_addr() as usize, hp);
         let h = human_chain(name, true, false);
         if h != 0 {
-            call_regs(0x0096_9C90, 0, h, 0, 0, 0, &[arg0_addr()]);
+            call_regs(0x0096_9C90, 0, h, M, M, M, &[arg0_addr()]);
             return 0;
         }
         let v = vehicle_find(name);
@@ -1646,13 +1772,13 @@ unsafe fn set_current_hit_points_impl(l: u32) -> i32 {
             let t = hp as f64;
             let int = if t.is_nan() || t.abs() >= 9.223372036854775808e18 { 0 } else { t as i64 as u32 };
             let veh = vcall(v, 13);
-            call_regs(0x00AB_B6B0, 0, veh, 0, 0, 0, &[int]);
+            call_regs(0x00AB_B6B0, 0, veh, M, M, M, &[int]);
             return 0;
         }
         let m = door_find(name);
         if m != 0 {
             let int = ftol2_sse(hp);
-            call_regs(0x00A5_BAF0, 0, 0, 0, m, 0, &[int]);
+            call_regs(0x00A5_BAF0, 0, M, M, m, M, &[int]);
         }
     }
     0
@@ -1682,20 +1808,25 @@ counted!(on_dismiss, I_ON_DISMISS, on_dismiss_impl, pop_ecx);
 /// 1 (the stale slot with no arguments).
 unsafe fn spawning_pedestrians_impl(l: u32) -> i32 {
     unsafe {
+        // EBX starts as L->base; `setne bl` puts the despawn flag in its low byte.
+        let base = rd(l as usize + 0xC);
         let n = nargs(l).min(2);
         let enable = truth(slot(l, -n));
         let despawn = flag_at(l, n - 1, true);
+        set_ebx((base & !0xFF) | despawn as u32);
         wb(arg0_addr() as usize, enable as u8); // `setne [esp+0x14]` of the first argument's truth
+        // EAX = the last flag read (the despawn flag when it has its own slot).
+        let eax = if n - 1 > 0 { despawn as u32 } else { enable as u32 };
         if enable {
             wb(0x0215_DA25, 1);
             wb(0x0215_DA05, 1);
-            call(0x00B7_DA30);
+            call_regs(0x00B7_DA30, eax, M, M, M, M, &[]);
         } else {
             wb(0x0215_DA25, 0);
             wb(0x0215_DA05, 0);
-            call(0x00B7_DA30);
+            call_regs(0x00B7_DA30, eax, M, M, M, M, &[]);
             if despawn {
-                call_regs(0x0093_D310, 0, 0, 0, 0, 0, &[1, 0]);
+                call_regs(0x0093_D310, M, M, M, 0, M, &[1, 0]);
             }
         }
     }
@@ -1711,13 +1842,14 @@ unsafe fn vehicle_suppress_npc_exit_impl(l: u32) -> i32 {
         let n = nargs(l).min(2);
         let name = tostring(l, -n);
         let flag = flag_at(l, n - 1, true);
-        let v = call_regs(SCRIPT_VEHICLE_FROM_NAME, name, 0, 0, 0, 0, &[]);
+        set_ebx((entry_ebx() & !0xFF) | flag as u32); // `setne bl`
+        let v = call_regs(SCRIPT_VEHICLE_FROM_NAME, name, M, M, M, M, &[]);
         if v == 0 {
             return 0;
         }
         let ai = v + 0x8554;
-        call_regs(0x00B2_C4B0, 0, 0, 0, 0, 0, &[ai, flag as u32]);
-        call_regs(0x00B2_C370, 0, 0, 0, 0, 0, &[ai, flag as u32]);
+        call_regs(0x00B2_C4B0, 0, M, M, M, M, &[ai, flag as u32]);
+        call_regs(0x00B2_C370, 0, M, M, M, M, &[ai, flag as u32]);
     }
     0
 }
@@ -1739,11 +1871,11 @@ unsafe fn vint_dataitem_get_impl(l: u32) -> i32 {
             return 0;
         }
         let mut values = [[0u32; 4]; 32];
-        call_regs(VINT_DATAITEM_COPY_VALUES, values.as_mut_ptr() as u32, 0, 0, 0, 0, &[rec]);
+        call_regs(VINT_DATAITEM_COPY_VALUES, values.as_mut_ptr() as u32, M, M, M, M, &[rec]);
         let count = (rd(rec as usize + 0x214) as i32).min(32);
         let mut total = 0i32;
         for k in 0..count.max(0) as usize {
-            total = total.wrapping_add(call_regs(VINT_VALUE_PUSH_LUA, l, 0, values[k].as_mut_ptr() as u32, 0, 0, &[]) as i32);
+            total = total.wrapping_add(call_regs(VINT_VALUE_PUSH_LUA, l, M, values[k].as_mut_ptr() as u32, M, M, &[]) as i32);
         }
         for v in values.iter_mut().rev() {
             value_free(v.as_mut_ptr() as u32);
@@ -1762,6 +1894,7 @@ unsafe fn npc_combat_enable_impl(l: u32) -> i32 {
         let n = nargs(l).min(2);
         let name = tostring(l, -n);
         let enable = flag_at(l, n - 1, true);
+        set_ebx((entry_ebx() & !0xFF) | enable as u32); // `setne bl`
         if name == 0 {
             return 0;
         }
@@ -1770,7 +1903,9 @@ unsafe fn npc_combat_enable_impl(l: u32) -> i32 {
             None => return 0,
         };
         if h != 0 {
-            call_regs(0x0044_0CE0, 0, 0, 0, 0, 0, &[h + 0xF8, !enable as u32]);
+            // `sete cl; push ecx`: the whole ECX (upper bytes are the leftover) is the argument.
+            let c = (mecx() & !0xFF) | (!enable as u32);
+            call_regs(0x0044_0CE0, 0, c, M, M, M, &[h + 0xF8, c]);
         }
     }
     0
@@ -1795,7 +1930,7 @@ unsafe fn npc_weapon_spread_impl(l: u32) -> i32 {
             None => return 0,
         };
         if h != 0 {
-            call_regs(0x009D_3310, 0, 0, 0, 0, 0, &[h, arg0_addr()]);
+            call_regs(0x009D_3310, 0, M, M, M, M, &[h, arg0_addr()]);
         }
     }
     0
@@ -1810,7 +1945,7 @@ unsafe fn waypoint_remove_impl(l: u32) -> i32 {
         let n = nargs(l).min(1);
         // The original keeps the count in its own argument slot and the default at entry_esp() - 4.
         let sync = opt_int_at(0x00A5_4020, l, n, arg0_addr(), entry_esp() - 4);
-        call_regs(0x0077_1350, 0, 0, 0, sync, 0, &[]);
+        call_regs(0x0077_1350, 0, M, M, sync, M, &[]);
     }
     0
 }
@@ -1820,7 +1955,7 @@ counted!(waypoint_remove, I_WAYPOINT_REMOVE, waypoint_remove_impl);
 
 /// A vec3 passed by value to waypoint_add_position (ESI = sync).
 unsafe fn waypoint_add_position(sync: u32, src: usize) {
-    unsafe { call_regs(0x0077_1240, 0, 0, 0, sync, 0, &[rd(src), rd(src + 4), rd(src + 8)]) };
+    unsafe { call_regs(0x0077_1240, 0, M, M, sync, M, &[rd(src), rd(src + 4), rd(src + 8)]) };
 }
 
 /// `waypoint_add(name, [sync = 3])` -> the object waypoint's handle (signed), 0 for a trigger or
@@ -1829,12 +1964,13 @@ unsafe fn waypoint_add_impl(l: u32) -> i32 {
     unsafe {
         let n = nargs(l).min(2);
         let name = tostring(l, -n);
+        set_ebx(name); // EBX = the first argument
         let b = aligned_base();
         let sync = opt_int_at(0x00A5_4020, l, n - 1, b - 4, b - 8);
         let object_handle = |human_obj: u32| -> f64 {
             let veh = vcall(human_obj, 13);
             let handle = rd(veh as usize + 0x44);
-            call_regs(0x0076_7830, 0, 0, 0, 0, 0, &[handle, 1, sync]) as i32 as f64
+            call_regs(0x0076_7830, 0, M, M, M, M, &[handle, 1, sync]) as i32 as f64
         };
         let v = vehicle_find(name);
         if v != 0 && vcall(v, 11) as u8 != 0 {
@@ -1846,15 +1982,15 @@ unsafe fn waypoint_add_impl(l: u32) -> i32 {
             push_number(l, object_handle(o));
             return 1;
         }
-        let t = call_regs(TRIGGER_FIND_BY_NAME, name, 0, 0, 0, 0, &[]);
+        let t = call_regs(TRIGGER_FIND_BY_NAME, name, M, M, M, M, &[]);
         if t != 0 {
             waypoint_add_position(sync, t as usize + 0x14);
             push_number(l, 0.0);
             return 1;
         }
         let ph = b - 4;
-        call_regs(STRING_CRC32, ph, 0, 0, 0, 0, &[name]);
-        let nav = call_regs(NAVPOINT_FIND, ph, 0, 0, 0, 0, &[]);
+        call_regs(STRING_CRC32, ph, M, M, M, M, &[name]);
+        let nav = call_regs(NAVPOINT_FIND, ph, M, M, M, M, &[]);
         if nav != 0 {
             waypoint_add_position(sync, nav as usize + 0x1C);
             push_number(l, 0.0);
@@ -1893,10 +2029,11 @@ unsafe fn hud_timer_set_impl(l: u32) -> i32 {
         let b = aligned_base();
         let (left_addr, def_addr) = (b - 16, b - 12);
         let sync = opt_int_at(0x00A5_3960, l, c, left_addr, def_addr);
-        call_regs(0x0078_DEE0, 0, 0, 0, 0, 0, &[i, ms, sync, left_addr, def_addr]);
+        // EAX = the sync value, EDX = ms, ESI = i, EDI = L, EBX = the callback name.
+        call_b(0x0078_DEE0, sync, M, ms, callback, i, l, &[i, ms, sync, left_addr, def_addr]);
         wd((b - 4) as usize, i);
         wd((b - 8) as usize, ms);
-        call_regs(0x00A5_2FD0, b - 4, 0, 0, 0, callback, &[]);
+        call_b(0x00A5_2FD0, b - 4, M, M, callback, i, callback, &[]);
     }
     0
 }
@@ -1919,6 +2056,7 @@ unsafe fn get_current_hit_points_impl(l: u32) -> i32 {
         if v != 0 {
             let veh = vcall(v, 13);
             if veh != 0 {
+                set_ecx(rd(veh as usize + 0x8C28)); // `mov ecx, [eax + 0x8C28]`
                 push_number(l, rd(veh as usize + 0x8C28) as f64);
                 return 1;
             }
@@ -1936,6 +2074,7 @@ unsafe fn get_current_hit_points_impl(l: u32) -> i32 {
         } else {
             hp = rd(mp + 0xCC);
         }
+        set_ecx(hp); // the hit points end up in ECX
         push_number(l, hp as f64);
     }
     1
@@ -1947,20 +2086,24 @@ shadow_checked!(get_current_hit_points, I_GET_CURRENT_HIT_POINTS, get_current_hi
 /// `vint_document_unload([handle])`: sets the document's unload request byte (+0x572).
 unsafe fn vint_document_unload_impl(l: u32) -> i32 {
     unsafe {
+        // `mov ecx, [edi + 8]; mov edx, [edi + 0xC]` (top, base) before anything else.
+        set_ecx(top(l));
+        set_edx(rd(l as usize + 0xC));
         let nn = nargs(l);
         let mut doc = 0u32;
         if nn <= 0 {
-            doc = call_regs(VINT_LUA_CURRENT_DOCUMENT, 0, 0, 0, 0, 0, &[]);
+            doc = call_regs(VINT_LUA_CURRENT_DOCUMENT, 0, M, M, M, M, &[]);
         } else {
             let s = slot(l, -1);
             if s != 0 {
                 let ty = rd(s as usize);
                 if ty == 0 {
-                    doc = call_regs(VINT_LUA_CURRENT_DOCUMENT, 0, 0, 0, 0, 0, &[]);
+                    doc = call_regs(VINT_LUA_CURRENT_DOCUMENT, 0, M, M, M, M, &[]);
                 } else if ty == 3 {
                     let h = int_arg(l, -1);
                     if h != 0 && (h as u16) < 12 {
                         let rec = 0x0319_F6B0 + (h as u16 as u32) * 0x57C;
+                        set_ecx(rec); // `movzx ecx, ax; imul; add`
                         if rd(rec as usize + 0x4C) == h {
                             doc = rec;
                         }
@@ -1983,6 +2126,7 @@ unsafe fn on_vehicle_exit_impl(l: u32) -> i32 {
     unsafe {
         let n = nargs(l).min(2);
         let cb = tostring(l, -n);
+        set_ebx(cb); // EBX = the first argument
         let name = tostring(l, 1 - n);
         let h = find_human(name);
         if h != 0 {

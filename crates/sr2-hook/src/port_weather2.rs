@@ -11,6 +11,7 @@
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
+use crate::port_hot57a::{Fx, xadd, xmul, xsub};
 use crate::portlib::*;
 use crate::{detour, log};
 
@@ -218,19 +219,26 @@ const DT: usize = 0x00E8_437C; // frame time in seconds (f32)
 
 /// 0x4B4E80 tod_zone_fade_start_f32 (ECX = zone record, EDX = &target f32). Re-bases `from` to the
 /// current blend when the weight is positive, makes `target` the new target and restarts the blend.
-unsafe fn fade_start_f32(rec: usize, target: usize) {
+/// Returns the status word the original's `fnstsw ax` (right after `fcom [rec + 0x10]`, one value on the
+/// x87 stack) leaves in AX.
+unsafe fn fade_start_f32(rec: usize, target: usize) -> u32 {
     unsafe {
-        if jp5(0.0, ld(rec + 0x10)) {
+        let mut fx = Fx::default();
+        let m = fx.ld(rd(rec + 0x10));
+        let cc = fx.cmp(0.0, m);
+        let sw = fx.sw(1, cc);
+        if cc != 0x100 {
             cpq(rec, target);
             wb(rec + 0xC, 1);
             wd(rec + 8, 1.0f32.to_bits());
         } else {
             let (x, from, t) = (ld(rec), ld(rec + 4), ld(rec + 8));
-            st(rec + 4, (x - from) * t + from);
+            st(rec + 4, xadd(xmul(xsub(x, from), t), from));
             cpq(rec, target);
             wb(rec + 0xC, 1);
             wd(rec + 8, 0.0f32.to_bits());
         }
+        sw
     }
 }
 
@@ -262,30 +270,33 @@ unsafe fn fade_step(rec: usize, animate: u32, act: usize, w: usize, dur: usize, 
     }
 }
 
-/// 0x4B5050 tod_zone_fade_start_vec3 (ECX = zone record, EDX = &target vec3).
-unsafe fn fade_start_vec3(rec: usize, target: usize) {
+/// 0x4B5050 tod_zone_fade_start_vec3 (ECX = zone record, EDX = &target vec3). Returns the EAX / EDX the original
+/// ends with: the target's y and z bits (the last two loads of its copy).
+unsafe fn fade_start_vec3(rec: usize, target: usize) -> (u32, u32) {
     unsafe {
         let tnew = if jp5(0.0, ld(rec + 0x20)) {
             1.0f32
         } else {
-            let d0 = (ld(rec) - ld(rec + 0xC)) as f32 as f64;
-            let d1 = (ld(rec + 4) - ld(rec + 0x10)) as f32 as f64;
-            let d2 = (ld(rec + 8) - ld(rec + 0x14)) as f32 as f64;
+            let d0 = xsub(ld(rec), ld(rec + 0xC)) as f32 as f64;
+            let d1 = xsub(ld(rec + 4), ld(rec + 0x10)) as f32 as f64;
+            let d2 = xsub(ld(rec + 8), ld(rec + 0x14)) as f32 as f64;
             let t = ld(rec + 0x18);
-            let p0 = (d0 * t) as f32 as f64;
-            let p1 = (d1 * t) as f32 as f64;
-            let p2 = (t * d2) as f32 as f64;
-            st(rec + 0xC, p0 + ld(rec + 0xC));
-            st(rec + 0x10, ld(rec + 0x10) + p1);
-            st(rec + 0x14, ld(rec + 0x14) + p2);
+            let p0 = xmul(d0, t) as f32 as f64;
+            let p1 = xmul(d1, t) as f32 as f64;
+            let p2 = xmul(t, d2) as f32 as f64;
+            st(rec + 0xC, xadd(p0, ld(rec + 0xC)));
+            st(rec + 0x10, xadd(ld(rec + 0x10), p1));
+            st(rec + 0x14, xadd(ld(rec + 0x14), p2));
             0.0f32
         };
         wd(rec, rd(target));
-        wd(rec + 4, rd(target + 4));
+        let y = rd(target + 4);
+        wd(rec + 4, y);
         let z = rd(target + 8);
         wd(rec + 0x18, tnew.to_bits());
         wb(rec + 0x1C, 1);
         wd(rec + 8, z);
+        (y, z)
     }
 }
 
@@ -312,22 +323,34 @@ unsafe fn approach_rust(cur: u32, target: u32) -> f64 {
 }
 
 /// 0x4D63E0 sun_world_position (EAX = sky object or 0, ESI = out vec3) -> EAX = ESI: the camera
-/// position plus the sun direction (0, length, 0) turned by the object's matrix (+0x20).
-unsafe fn sun_world_position(obj: u32, out: usize) {
+/// position plus the sun direction (0, length, 0) turned by the object's matrix (+0x20). The original's
+/// locals sit at E - 0x18 (the direction) and E - 0xC (the callee's result), E = its entry ESP; the framed
+/// thunk keeps that memory free so the callee fills the same addresses. ECX / EDX end as 0x406810 leaves them
+/// (unchanged without an object).
+unsafe fn sun_world_position(r: &mut Pushad, frame: usize) {
     unsafe {
+        let (obj, out) = (r.eax, r.esi as usize);
         let (cx, cy, cz) = (ld(0x025F_5B14), ld(0x025F_5B18), ld(0x025F_5B1C));
         if obj != 0 {
-            let v: [u32; 3] = [0, q32(rd(0x00E9_8FFC)), 0];
-            let mut o = [0u32; 3];
-            let p = call_regs(0x0040_6810, 0, obj + 0x20, v.as_ptr() as u32, out as u32, 0, &[o.as_mut_ptr() as u32]) as usize;
-            st(out, ld(p) + cx);
-            st(out + 4, ld(p + 4) + cy);
-            st(out + 8, ld(p + 8) + cz);
+            let v = frame - 0x18;
+            let o = frame - 0xC;
+            wd(v, 0);
+            wd(v + 4, q32(rd(0x00E9_8FFC)));
+            wd(v + 8, 0);
+            let mut g = crate::port_hot57a::R7 { eax: o as u32, ecx: obj + 0x20, edx: v as u32, ebx: r.ebx, esi: r.esi, edi: r.edi, ebp: r.ebp };
+            crate::port_hot57a::call_all(0x0040_6810, &mut g, &[o as u32], false);
+            let p = g.eax as usize;
+            st(out, xadd(ld(p), cx));
+            st(out + 4, xadd(ld(p + 4), cy));
+            st(out + 8, xadd(ld(p + 8), cz));
+            r.ecx = g.ecx;
+            r.edx = g.edx;
         } else {
-            st(out, cx + 0.0);
-            st(out + 4, cy + ld64(0x00E5_CC70));
-            st(out + 8, 0.0 + cz);
+            st(out, xadd(cx, 0.0));
+            st(out + 4, xadd(cy, ld64(0x00E5_CC70)));
+            st(out + 8, xadd(0.0, cz));
         }
+        r.eax = r.esi;
     }
 }
 
@@ -866,14 +889,44 @@ macro_rules! entry {
     };
 }
 
-entry!(fade_start_f32_entry, fade_start_f32_thunk, "ret", FADE_START_F32, 0, false, |r, a| regions [(r.ecx as usize, 0x18)], fade_start_f32(r.ecx as usize, r.edx as usize));
+entry!(fade_start_f32_entry, fade_start_f32_thunk, "ret", FADE_START_F32, 0, false, |r, a| regions [(r.ecx as usize, 0x18)], { let sw = fade_start_f32(r.ecx as usize, r.edx as usize); r.eax = (r.eax & 0xFFFF_0000) | sw; });
 entry!(fade_step_f32_entry, fade_step_f32_thunk, "ret 4", FADE_STEP_F32, 1, false, |r, a| regions [(r.ecx as usize, 0x18)], fade_step(r.ecx as usize, *a, 0xC, 0x10, 0x14, 8));
-entry!(fade_start_vec3_entry, fade_start_vec3_thunk, "ret", FADE_START_VEC3, 0, false, |r, a| regions [(r.ecx as usize, 0x28)], fade_start_vec3(r.ecx as usize, r.edx as usize));
+entry!(fade_start_vec3_entry, fade_start_vec3_thunk, "ret", FADE_START_VEC3, 0, false, |r, a| regions [(r.ecx as usize, 0x28)], { let (y, z) = fade_start_vec3(r.ecx as usize, r.edx as usize); r.eax = y; r.edx = z; });
 entry!(fade_step_vec3_entry, fade_step_vec3_thunk, "ret 4", FADE_STEP_VEC3, 1, false, |r, a| regions [(r.ecx as usize, 0x28)], fade_step(r.ecx as usize, *a, 0x1C, 0x20, 0x24, 0x18));
-entry!(sun_pos_entry, sun_pos_thunk, "ret", SUN_POS, 0, true, |r, a| regions [(r.esi as usize, 12)], {
-    sun_world_position(r.eax, r.esi as usize);
-    r.eax = r.esi;
-});
+/// The framed entry of `sun_world_position` (see there): the shadow check is the usual one.
+extern "C" fn sun_pos_entry(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        unsafe fn rust(r: &mut Pushad, a: *const u32) {
+            unsafe { sun_world_position(r, a as usize - 4) }
+        }
+        let regions = [(r.esi as usize, 12usize)];
+        shadowed(SUN_POS, r, a, 0, &regions, true, rust);
+    }
+}
+
+#[unsafe(naked)]
+extern "C" fn sun_pos_thunk() {
+    std::arch::naked_asm!(
+        "sub esp, 24",
+        "pushad",
+        "mov eax, esp",
+        "lea ecx, [esp + 60]",
+        "sub esp, 128",
+        "movups [esp], xmm0", "movups [esp + 16], xmm1", "movups [esp + 32], xmm2", "movups [esp + 48], xmm3",
+        "movups [esp + 64], xmm4", "movups [esp + 80], xmm5", "movups [esp + 96], xmm6", "movups [esp + 112], xmm7",
+        "push ecx",
+        "push eax",
+        "call {f}",
+        "add esp, 8",
+        "movups xmm0, [esp]", "movups xmm1, [esp + 16]", "movups xmm2, [esp + 32]", "movups xmm3, [esp + 48]",
+        "movups xmm4, [esp + 64]", "movups xmm5, [esp + 80]", "movups xmm6, [esp + 96]", "movups xmm7, [esp + 112]",
+        "add esp, 128",
+        "popad",
+        "add esp, 24",
+        "ret",
+        f = sym sun_pos_entry,
+    )
+}
 entry!(amb_slot0_entry, amb_slot0_thunk, "ret", AMB_SLOT0, 0, false, |r, a| regions [(r.eax as usize, 12)], { ambient_get(r.eax as usize, 0x00E9_D3CC, 0x0265_8DE8); r.ecx = rd(0x00E9_8948); });
 entry!(amb_level_entry, amb_level_thunk, "ret", AMB_LEVEL, 0, false, |r, a| regions [(r.eax as usize, 12)], { ambient_get(r.eax as usize, 0x00E9_D3D8, 0x0265_8DF4); r.ecx = rd(0x00E9_8948); });
 entry!(amb_tree_entry, amb_tree_thunk, "ret", AMB_TREE, 0, false, |r, a| regions [(r.eax as usize, 12)], { ambient_get(r.eax as usize, 0x00E9_D3E4, 0x0265_8E00); r.ecx = rd(0x00E9_8948); });
@@ -1888,7 +1941,9 @@ mod tests {
                 let op = if rng.below(3) == 0 { 0 } else { op };
                 let outp = out.as_mut_ptr() as usize;
                 same(&[(outp, 16)], "sun_world_position", i, || call_regs(0x4D63E0, op, 0, 0, outp as u32, 0, &[]) as u64, || {
-                    sun_world_position(op, outp);
+                    let mut fr = [0u32; 8];
+                    let mut pr = Pushad { edi: 0, esi: outp as u32, ebp: 0, esp: 0, ebx: 0, edx: 0, ecx: 0, eax: op };
+                    sun_world_position(&mut pr, fr.as_mut_ptr() as usize + 24);
                     outp as u64
                 });
                 // the ambient colours (values are only copied: signalling NaNs allowed)

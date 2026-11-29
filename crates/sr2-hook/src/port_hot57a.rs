@@ -43,6 +43,219 @@ use crate::{detour, log};
 const SHADOW_CALLS: u32 = 3000;
 const SHADOW_BYTES: usize = 64 * 1024;
 
+// --- shared helpers for the leftover-register work of round 13 (used by other port files too) -----
+
+/// The seven general registers going into and coming out of `call_all`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct R7 {
+    pub eax: u32,
+    pub ecx: u32,
+    pub edx: u32,
+    pub ebx: u32,
+    pub esi: u32,
+    pub edi: u32,
+    pub ebp: u32,
+}
+
+#[repr(C)]
+struct CallBlk {
+    f: u32,
+    r: R7,
+    args: [u32; 8],
+    esp: u32,
+    want: u32,
+    st0: [u32; 2],
+    tops: [u32; 2],
+}
+
+/// Call `f` with all seven registers from `r` and up to eight stack words (a `ret N` callee pops its
+/// own; a cdecl callee leaves them), then capture all seven registers back into `r`. When
+/// `want_st0` and the callee left a value on the x87 stack it is popped and returned (as f64); the
+/// flag says whether there was one (a stubbed callee may leave nothing).
+pub(crate) unsafe fn call_all2(f: usize, r: &mut R7, args: &[u32], want_st0: bool) -> (f64, bool) {
+    let mut b = CallBlk { f: f as u32, r: *r, args: [0; 8], esp: 0, want: want_st0 as u32, st0: [0; 2], tops: [0; 2] };
+    for (i, a) in args.iter().take(8).enumerate() {
+        b.args[i] = *a;
+    }
+    unsafe {
+        // Above the eight argument words: the target, then nine copies of the block pointer, so that
+        // after the callee popped 0..32 bytes one of them is still at [esp + 36].
+        std::arch::asm!(
+            "push ebp", "push ebx", "push esi", "push edi",
+            "mov [eax + 64], esp",
+            "fnstsw word ptr [eax + 80]",
+            "push eax", "push eax", "push eax", "push eax", "push eax",
+            "push eax", "push eax", "push eax", "push eax",
+            "push dword ptr [eax]",
+            "push dword ptr [eax + 60]", "push dword ptr [eax + 56]",
+            "push dword ptr [eax + 52]", "push dword ptr [eax + 48]",
+            "push dword ptr [eax + 44]", "push dword ptr [eax + 40]",
+            "push dword ptr [eax + 36]", "push dword ptr [eax + 32]",
+            "mov ecx, [eax + 8]", "mov edx, [eax + 12]", "mov ebx, [eax + 16]",
+            "mov esi, [eax + 20]", "mov edi, [eax + 24]", "mov ebp, [eax + 28]",
+            "mov eax, [eax + 4]",
+            "call dword ptr [esp + 32]",
+            "push ebx",
+            "mov ebx, [esp + 40]",
+            "mov [ebx + 4], eax", "mov [ebx + 8], ecx", "mov [ebx + 12], edx",
+            "mov [ebx + 20], esi", "mov [ebx + 24], edi", "mov [ebx + 28], ebp",
+            "pop dword ptr [ebx + 16]",
+            "fnstsw word ptr [ebx + 82]",
+            "mov ax, [ebx + 82]",
+            "xor ax, [ebx + 80]",
+            "and ax, 0x3800",
+            "jz 2f",
+            "cmp dword ptr [ebx + 68], 0",
+            "je 2f",
+            "fstp qword ptr [ebx + 72]",
+            "mov dword ptr [ebx + 84], 1",
+            "2:",
+            "mov esp, [ebx + 64]",
+            "pop edi", "pop esi", "pop ebx", "pop ebp",
+            inout("eax") &mut b as *mut CallBlk => _,
+            lateout("ecx") _,
+            lateout("edx") _,
+            clobber_abi("C"),
+        );
+    }
+    *r = b.r;
+    (f64::from_bits(b.st0[0] as u64 | (b.st0[1] as u64) << 32), b.tops[1] != 0)
+}
+
+/// `call_all2` for callers that always expect a value on ST0 when they ask for one.
+pub(crate) unsafe fn call_all(f: usize, r: &mut R7, args: &[u32], want_st0: bool) -> f64 {
+    unsafe { call_all2(f, r, args, want_st0).0 }
+}
+
+/// Sticky x87 status bits and the comparison codes, for ports that leave `fnstsw ax` in EAX.
+/// `ld` models `fld dword` (signalling NaN -> IE, denormal -> DE); `cmp` models `fcom` and friends.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Fx {
+    pub flags: u32,
+}
+
+impl Fx {
+    /// `fld dword` of these bits: the value as the x87 holds it.
+    #[inline(always)]
+    pub fn ld(&mut self, bits: u32) -> f64 {
+        let e = (bits >> 23) & 0xFF;
+        let m = bits & 0x007F_FFFF;
+        if e == 0xFF && m != 0 && m & 0x0040_0000 == 0 {
+            self.flags |= 1;
+        }
+        if e == 0 && m != 0 {
+            self.flags |= 2;
+        }
+        f32::from_bits(bits) as f64
+    }
+
+    /// The condition bits C3 / C2 / C0 of `fcom a, b` (a = ST0); an unordered compare also sets IE.
+    #[inline(always)]
+    pub fn cmp(&mut self, a: f64, b: f64) -> u32 {
+        if a.is_nan() || b.is_nan() {
+            self.flags |= 1;
+            0x4500
+        } else if a < b {
+            0x100
+        } else if a == b {
+            0x4000
+        } else {
+            0
+        }
+    }
+
+    /// `a + b` in 53-bit precision; sets the sticky PE bit when the sum is inexact.
+    #[inline(always)]
+    pub fn add(&mut self, a: f64, b: f64) -> f64 {
+        let s = a + b;
+        if s.is_finite() {
+            let bb = s - a;
+            let err = (a - (s - bb)) + (b - bb);
+            if err != 0.0 {
+                self.flags |= 0x20;
+            }
+        }
+        s
+    }
+
+    /// `a - b` in 53-bit precision (PE when inexact).
+    #[inline(always)]
+    pub fn sub(&mut self, a: f64, b: f64) -> f64 {
+        self.add(a, -b)
+    }
+
+    /// `fstp dword`: the f32, with PE when the store rounded.
+    #[inline(always)]
+    pub fn st32(&mut self, v: f64) -> f32 {
+        let f = v as f32;
+        if !v.is_nan() && f as f64 != v {
+            self.flags |= 0x20;
+        }
+        f
+    }
+
+    /// The status word `fnstsw` returns with `depth` values on the x87 stack and condition bits `cc`.
+    #[inline(always)]
+    pub fn sw(&self, depth: u32, cc: u32) -> u32 {
+        cc | self.flags | ((8u32.wrapping_sub(depth) & 7) << 11)
+    }
+}
+
+/// The x87 result when an operand of a binary op is a NaN: the NaN operand (quieted), or when both are
+/// NaNs the one with the larger significand. `None` when neither is a NaN.
+#[inline(always)]
+pub(crate) fn xnan(a: f64, b: f64) -> Option<f64> {
+    let (an, bn) = (a.is_nan(), b.is_nan());
+    if !an && !bn {
+        return None;
+    }
+    let qb = 0x0008_0000_0000_0000u64;
+    if an && bn {
+        let (fa, fb) = (a.to_bits() & 0x000F_FFFF_FFFF_FFFF, b.to_bits() & 0x000F_FFFF_FFFF_FFFF);
+        return Some(f64::from_bits(if fb > fa { b.to_bits() | qb } else { a.to_bits() | qb }));
+    }
+    Some(f64::from_bits(if an { a.to_bits() | qb } else { b.to_bits() | qb }))
+}
+
+#[inline(always)]
+pub(crate) fn xmul(a: f64, b: f64) -> f64 {
+    match xnan(a, b) {
+        Some(n) => n,
+        None => a * b,
+    }
+}
+
+#[inline(always)]
+pub(crate) fn xadd(a: f64, b: f64) -> f64 {
+    match xnan(a, b) {
+        Some(n) => n,
+        None => a + b,
+    }
+}
+
+#[inline(always)]
+pub(crate) fn xsub(a: f64, b: f64) -> f64 {
+    match xnan(a, b) {
+        Some(n) => n,
+        None => a - b,
+    }
+}
+
+#[inline(always)]
+pub(crate) fn xdiv(a: f64, b: f64) -> f64 {
+    match xnan(a, b) {
+        Some(n) => n,
+        None => a / b,
+    }
+}
+
+/// What `fld dword` / `fstp dword` does to a signalling NaN (the shared copy).
+#[inline(always)]
+pub(crate) fn qnan(b: u32) -> u32 {
+    if b & 0x7F80_0000 == 0x7F80_0000 && b & 0x007F_FFFF != 0 { b | 0x0040_0000 } else { b }
+}
+
 // --- original bodies (tools/body_bytes.py, explicit ends) -----------------------------------------
 
 const B_VEC3_MUL: [u8; 191] = [
@@ -305,26 +518,28 @@ unsafe fn call_st0(f: usize, eax: u32, ecx: u32, edx: u32, esi: u32, edi: u32, a
 unsafe fn vec3_mul_core(m: usize, v: usize, out: usize) {
     unsafe {
         let (z, y, x) = (rf64(v + 8), rf64(v + 4), rf64(v));
-        let zt0 = (z * rf64(m + 0x18)) as f32;
-        let zt1 = (z * rf64(m + 0x1C)) as f32;
-        let zt2 = (z * rf64(m + 0x20)) as f32;
-        let yt0 = (y * rf64(m + 0x0C)) as f32;
-        let yt1 = (y * rf64(m + 0x10)) as f32;
-        let yt2 = (y * rf64(m + 0x14)) as f32;
-        let xt0 = (x * rf64(m)) as f32;
-        let xt1 = (x * rf64(m + 4)) as f32;
-        let xt2 = (x * rf64(m + 8)) as f32;
-        let s0 = (xt0 as f64 + yt0 as f64) as f32;
-        let s1 = (xt1 as f64 + yt1 as f64) as f32;
-        let s2 = (xt2 as f64 + yt2 as f64) as f32;
-        *(out as *mut f32) = (s0 as f64 + zt0 as f64) as f32;
-        *((out + 4) as *mut f32) = (s1 as f64 + zt1 as f64) as f32;
-        *((out + 8) as *mut f32) = (s2 as f64 + zt2 as f64) as f32;
+        let zt0 = xmul(z, rf64(m + 0x18)) as f32;
+        let zt1 = xmul(z, rf64(m + 0x1C)) as f32;
+        let zt2 = xmul(z, rf64(m + 0x20)) as f32;
+        let yt0 = xmul(y, rf64(m + 0x0C)) as f32;
+        let yt1 = xmul(y, rf64(m + 0x10)) as f32;
+        let yt2 = xmul(y, rf64(m + 0x14)) as f32;
+        let xt0 = xmul(x, rf64(m)) as f32;
+        let xt1 = xmul(x, rf64(m + 4)) as f32;
+        let xt2 = xmul(x, rf64(m + 8)) as f32;
+        let s0 = xadd(xt0 as f64, yt0 as f64) as f32;
+        let s1 = xadd(xt1 as f64, yt1 as f64) as f32;
+        let s2 = xadd(xt2 as f64, yt2 as f64) as f32;
+        *(out as *mut f32) = xadd(s0 as f64, zt0 as f64) as f32;
+        *((out + 4) as *mut f32) = xadd(s1 as f64, zt1 as f64) as f32;
+        *((out + 8) as *mut f32) = xadd(s2 as f64, zt2 as f64) as f32;
     }
 }
 
-extern "C" fn vec3_mul_rs(m: u32, v: u32, out: u32) -> u32 {
+extern "C" fn vec3_mul_rs(m: u32, v: u32, out: u32, slot: *mut u32) -> u32 {
     unsafe {
+        // the original's last scratch store into its own argument slot is the (quieted) x of `in`
+        let xb = qnan(rd(v as usize));
         if S_VEC3.tick() {
             let o = out as usize;
             let saved = [rd(o), rd(o + 4), rd(o + 8)];
@@ -344,17 +559,40 @@ extern "C" fn vec3_mul_rs(m: u32, v: u32, out: u32) -> u32 {
         } else {
             vec3_mul_core(m as usize, v as usize, out as usize);
         }
+        *slot = xb;
     }
     out
 }
 
+/// ECX = &mat33, EDX = &in, stack &out (plain ret). XMM0-7 are kept; the original's scratch stores
+/// overwrite its own argument slot, which `vec3_mul_rs` reproduces through the slot pointer.
 #[unsafe(naked)]
 extern "C" fn vec3_mul_thunk() {
     std::arch::naked_asm!(
         "push ecx", "push edx",
-        "push dword ptr [esp + 12]", "push edx", "push ecx",
+        "sub esp, 128",
+        "movups xmmword ptr [esp], xmm0",
+        "movups xmmword ptr [esp + 16], xmm1",
+        "movups xmmword ptr [esp + 32], xmm2",
+        "movups xmmword ptr [esp + 48], xmm3",
+        "movups xmmword ptr [esp + 64], xmm4",
+        "movups xmmword ptr [esp + 80], xmm5",
+        "movups xmmword ptr [esp + 96], xmm6",
+        "movups xmmword ptr [esp + 112], xmm7",
+        "lea eax, [esp + 140]",
+        "push eax",
+        "push dword ptr [esp + 144]", "push edx", "push ecx",
         "call {f}",
-        "add esp, 12",
+        "add esp, 16",
+        "movups xmm0, xmmword ptr [esp]",
+        "movups xmm1, xmmword ptr [esp + 16]",
+        "movups xmm2, xmmword ptr [esp + 32]",
+        "movups xmm3, xmmword ptr [esp + 48]",
+        "movups xmm4, xmmword ptr [esp + 64]",
+        "movups xmm5, xmmword ptr [esp + 80]",
+        "movups xmm6, xmmword ptr [esp + 96]",
+        "movups xmm7, xmmword ptr [esp + 112]",
+        "add esp, 128",
         "pop edx", "pop ecx",
         "ret",
         f = sym vec3_mul_rs,
@@ -375,10 +613,13 @@ extern "C" fn vec3_mul_thunk() {
 // and rows read M / lo / hi only after the previous row's stores, so overlapping buffers behave
 // like the original.
 
+/// `xs` = the saved XMM0-7 (32 dwords). The original ends with XMM0 = the last row-2 term A, XMM1 = the
+/// last row-2 term B and XMM2 = the last row-0 term B (all `movss` loads, so the upper lanes are 0).
 #[inline(always)]
-unsafe fn aabb_core(m: usize, lo: usize, hi: usize, out: usize) {
+unsafe fn aabb_core(m: usize, lo: usize, hi: usize, out: usize, xs: *mut u32) {
     unsafe {
         let o = out as *mut f32;
+        let (mut last_a, mut last_b, mut x2) = (0u32, 0u32, 0u32);
         for j in 0..3usize {
             let mut mn = 0f32;
             let mut mx = 0f32;
@@ -386,25 +627,33 @@ unsafe fn aabb_core(m: usize, lo: usize, hi: usize, out: usize) {
                 let mm = rf64(m + (3 * i + j) * 4);
                 let l = rf64(lo + i * 4);
                 let h = rf64(hi + i * 4);
-                let a = (mm * l) as f32;
-                let b = (mm * h) as f32;
-                let d = a as f64 - b as f64;
+                let a = xmul(mm, l) as f32;
+                let b = xmul(mm, h) as f32;
+                last_a = a.to_bits();
+                last_b = b.to_bits();
+                if i == 0 {
+                    x2 = last_b;
+                }
+                let d = xsub(a as f64, b as f64);
                 let (tmin, tmax) = if d >= 0.0 { (b, a) } else { (a, b) };
                 if i == 0 {
                     mn = tmin;
                     mx = tmax;
                 } else {
-                    mn = (tmin as f64 + mn as f64) as f32;
-                    mx = (tmax as f64 + mx as f64) as f32;
+                    mn = xadd(tmin as f64, mn as f64) as f32;
+                    mx = xadd(tmax as f64, mx as f64) as f32;
                 }
                 *o.add(j) = mn;
                 *o.add(3 + j) = mx;
             }
         }
+        for (k, v) in [last_a, 0, 0, 0, last_b, 0, 0, 0, x2, 0, 0, 0].into_iter().enumerate() {
+            *xs.add(k) = v;
+        }
     }
 }
 
-extern "C" fn aabb_rs(m: u32, lo: u32, hi: u32, out: u32) {
+extern "C" fn aabb_rs(m: u32, lo: u32, hi: u32, out: u32, xs: *mut u32) {
     unsafe {
         if S_AABB.tick() {
             let o = out as usize;
@@ -420,7 +669,7 @@ extern "C" fn aabb_rs(m: u32, lo: u32, hi: u32, out: u32) {
             for (k, s) in saved.iter().enumerate() {
                 wd(o + k * 4, *s);
             }
-            aabb_core(m as usize, lo as usize, hi as usize, o);
+            aabb_core(m as usize, lo as usize, hi as usize, o, xs);
             let mut bad = ra != 0x1357_9BDF;
             for (k, s) in orig.iter().enumerate() {
                 if rd(o + k * 4) != *s {
@@ -434,7 +683,7 @@ extern "C" fn aabb_rs(m: u32, lo: u32, hi: u32, out: u32) {
                 }
             }
         } else {
-            aabb_core(m as usize, lo as usize, hi as usize, out as usize);
+            aabb_core(m as usize, lo as usize, hi as usize, out as usize, xs);
         }
     }
 }
@@ -443,9 +692,29 @@ extern "C" fn aabb_rs(m: u32, lo: u32, hi: u32, out: u32) {
 extern "C" fn aabb_thunk() {
     std::arch::naked_asm!(
         "push eax", "push ecx", "push edx",
+        "sub esp, 128",
+        "movups xmmword ptr [esp], xmm0",
+        "movups xmmword ptr [esp + 16], xmm1",
+        "movups xmmword ptr [esp + 32], xmm2",
+        "movups xmmword ptr [esp + 48], xmm3",
+        "movups xmmword ptr [esp + 64], xmm4",
+        "movups xmmword ptr [esp + 80], xmm5",
+        "movups xmmword ptr [esp + 96], xmm6",
+        "movups xmmword ptr [esp + 112], xmm7",
+        "lea eax, [esp]",
+        "push eax",
         "push ecx", "push edx", "push esi", "push edi",
         "call {f}",
-        "add esp, 16",
+        "add esp, 20",
+        "movups xmm0, xmmword ptr [esp]",
+        "movups xmm1, xmmword ptr [esp + 16]",
+        "movups xmm2, xmmword ptr [esp + 32]",
+        "movups xmm3, xmmword ptr [esp + 48]",
+        "movups xmm4, xmmword ptr [esp + 64]",
+        "movups xmm5, xmmword ptr [esp + 80]",
+        "movups xmm6, xmmword ptr [esp + 96]",
+        "movups xmm7, xmmword ptr [esp + 112]",
+        "add esp, 128",
         "pop edx", "pop ecx", "pop eax",
         "ret",
         f = sym aabb_rs,
@@ -470,142 +739,228 @@ fn at(arr: usize, i: i32) -> usize {
     arr.wrapping_add((i as u32 as usize).wrapping_mul(8))
 }
 
-unsafe fn qs32(arr: usize, mut lo: i32, hi: i32) {
+/// The registers the original leaves: (EAX, ECX, EDX). `lo` is the argument slot the original
+/// writes (`mov [ebp+0xc], edi`) each time it goes round again. A recursive call leaves its own
+/// EAX / ECX / EDX behind.
+unsafe fn qs32(arr: usize, lo: &mut i32, hi: i32, extra: u32) -> (u32, u32, u32) {
     unsafe {
+        let (mut eax, mut ecx, mut edx): (u32, u32, u32);
         loop {
-            let pivot = rd(at(arr, lo.wrapping_add(hi) >> 1));
-            let mut i = lo;
+            let ebx = *lo;
             let mut j = hi;
+            let mid = ebx.wrapping_add(j) >> 1;
+            ecx = rd(at(arr, mid));
+            edx = rd(at(arr, mid) + 4);
+            let mut edi = ebx;
             loop {
-                while rd(at(arr, i)) < pivot {
-                    i = i.wrapping_add(1);
+                while rd(at(arr, edi)) < ecx {
+                    edi = edi.wrapping_add(1);
                 }
-                while pivot < rd(at(arr, j)) {
+                while ecx < rd(at(arr, j)) {
                     j = j.wrapping_sub(1);
                 }
-                if j < i {
+                if j < edi {
                     break;
                 }
-                if i != j {
-                    let pi = at(arr, i);
+                if j != edi {
                     let pj = at(arr, j);
-                    let (ki, vi) = (rd(pi), rd(pi + 4));
-                    let (kj, vj) = (rd(pj), rd(pj + 4));
-                    wd(pj, ki);
-                    wd(pj + 4, vi);
+                    let pi = at(arr, edi);
+                    let vj = rd(pj + 4);
+                    let kj = rd(pj);
+                    wd(pj, rd(pi));
+                    wd(pj + 4, rd(pi + 4));
                     wd(pi, kj);
                     wd(pi + 4, vj);
+                    edx = vj;
                 }
                 j = j.wrapping_sub(1);
-                i = i.wrapping_add(1);
-                if i > j {
+                edi = edi.wrapping_add(1);
+                if edi > j {
                     break;
                 }
             }
-            if lo < j {
-                qs32(arr, lo, j);
+            eax = j as u32;
+            if ebx < j {
+                let mut sub_lo = ebx;
+                let r = qs32(arr, &mut sub_lo, j, extra);
+                (eax, ecx, edx) = r;
             }
-            if i < hi {
-                lo = i;
+            if edi < hi {
+                *lo = edi;
             } else {
                 break;
             }
         }
+        (eax, ecx, edx)
     }
 }
 
-#[inline(always)]
-unsafe fn rd64(p: usize) -> u64 {
-    // dword0 is the high half of the comparison key
-    unsafe { ((rd(p) as u64) << 32) | rd(p + 4) as u64 }
-}
-
-unsafe fn qs64(arr: usize, mut lo: i32, hi: i32) {
+/// Same shape for the 64-bit-key sort. The last write to ECX before the exit test is `lo` (re-read
+/// from the argument slot), EDX stays the pivot's first dword unless a recursive call replaced it.
+unsafe fn qs64(arr: usize, lo: &mut i32, hi: i32, extra: u32) -> (u32, u32, u32) {
     unsafe {
+        let (mut eax, mut ecx, mut edx): (u32, u32, u32);
         loop {
-            let pivot = rd64(at(arr, lo.wrapping_add(hi) >> 1));
-            let mut i = lo;
+            let top_lo = *lo;
             let mut j = hi;
+            let mid = top_lo.wrapping_add(j) >> 1;
+            let pk = rd(at(arr, mid));
+            let pv = rd(at(arr, mid) + 4);
+            edx = pk;
+            let mut edi = top_lo;
             loop {
-                while rd64(at(arr, i)) < pivot {
-                    i = i.wrapping_add(1);
+                // i scan: while (key, value) < (pk, pv)
+                loop {
+                    ecx = rd(at(arr, edi));
+                    if ecx < pk || (ecx == pk && rd(at(arr, edi) + 4) < pv) {
+                        edi = edi.wrapping_add(1);
+                    } else {
+                        break;
+                    }
                 }
-                while pivot < rd64(at(arr, j)) {
-                    j = j.wrapping_sub(1);
+                // j scan: while (pk, pv) < (key, value)
+                loop {
+                    ecx = rd(at(arr, j));
+                    if pk < ecx || (pk == ecx && pv < rd(at(arr, j) + 4)) {
+                        j = j.wrapping_sub(1);
+                    } else {
+                        break;
+                    }
                 }
-                if j < i {
+                if j < edi {
                     break;
                 }
-                if i != j {
-                    let pi = at(arr, i);
+                if j != edi {
                     let pj = at(arr, j);
-                    let (ki, vi) = (rd(pi), rd(pi + 4));
-                    let (kj, vj) = (rd(pj), rd(pj + 4));
-                    wd(pj, ki);
-                    wd(pj + 4, vi);
-                    wd(pi, kj);
+                    let pi = at(arr, edi);
+                    let vj = rd(pj + 4);
+                    wd(pj, rd(pi));
+                    wd(pj + 4, rd(pi + 4));
+                    wd(pi, ecx);
                     wd(pi + 4, vj);
                 }
                 j = j.wrapping_sub(1);
-                i = i.wrapping_add(1);
-                if i > j {
+                edi = edi.wrapping_add(1);
+                if edi > j {
                     break;
                 }
             }
-            if lo < j {
-                qs64(arr, lo, j);
+            eax = j as u32;
+            ecx = *lo as u32;
+            if *lo < j {
+                let mut sub_lo = *lo;
+                let r = qs64(arr, &mut sub_lo, j, extra);
+                (eax, ecx, edx) = r;
             }
-            if i < hi {
-                lo = i;
+            if edi < hi {
+                *lo = edi;
             } else {
                 break;
             }
         }
+        (eax, ecx, edx)
     }
 }
 
-/// Snapshot shadow shared by the two sorts: the range [lo, hi] (only when it is a sane size).
-unsafe fn sort_shadow(st: &Stat, run: unsafe fn(usize, i32, i32), arr: u32, lo: i32, hi: i32, extra: u32) {
-    unsafe {
-        let len = (hi as i64 - lo as i64 + 1).max(0) as usize;
-        let ok = len > 0 && len * 8 <= SHADOW_BYTES && lo >= 0 && (lo as i64 + len as i64) < 0x1000_0000;
-        if !ok {
-            run(arr as usize, lo, hi);
-            return;
-        }
-        let base = at(arr as usize, lo);
-        let saved: Vec<u8> = std::slice::from_raw_parts(base as *const u8, len * 8).to_vec();
-        call_regs(st.orig.load(Ordering::Relaxed), 0, 0, 0, 0, 0, &[arr, lo as u32, hi as u32, extra]);
-        let orig: Vec<u8> = std::slice::from_raw_parts(base as *const u8, len * 8).to_vec();
-        std::ptr::copy_nonoverlapping(saved.as_ptr(), base as *mut u8, len * 8);
-        run(arr as usize, lo, hi);
-        let mine = std::slice::from_raw_parts(base as *const u8, len * 8);
-        if mine != &orig[..] {
-            st.mismatch();
-            std::ptr::copy_nonoverlapping(orig.as_ptr(), base as *mut u8, len * 8);
-        }
-    }
+/// The range [lo, hi] the shadow may snapshot (only when it is a sane size).
+fn sort_shadow_ok(lo: i32, hi: i32) -> bool {
+    let len = (hi as i64 - lo as i64 + 1).max(0) as usize;
+    len > 0 && len * 8 <= SHADOW_BYTES && lo >= 0 && (lo as i64 + len as i64) < 0x1000_0000
 }
 
-extern "C" fn qsort32_rs(arr: u32, lo: i32, hi: i32, extra: u32) {
+/// The two sorts are cdecl `(arr, lo, hi, extra)`; the thunk hands the Rust body a pointer to the
+/// caller's argument words (the original writes `lo`) and a block for EAX / ECX / EDX.
+extern "C" fn qsort32_rs(args: *mut u32, out: *mut [u32; 3]) {
     unsafe {
-        if S_Q32.tick() {
-            sort_shadow(&S_Q32, qs32, arr, lo, hi, extra);
+        let (arr, hi, extra) = (*args, *args.add(2) as i32, *args.add(3));
+        let lo0 = *args.add(1) as i32;
+        let lo = &mut *(args.add(1) as *mut i32);
+        if S_Q32.tick() && sort_shadow_ok(lo0, hi) {
+            let len = (hi as i64 - lo0 as i64 + 1) as usize;
+            let base = at(arr as usize, lo0);
+            let saved: Vec<u8> = std::slice::from_raw_parts(base as *const u8, len * 8).to_vec();
+            call_regs(S_Q32.orig.load(Ordering::Relaxed), 0, 0, 0, 0, 0, &[arr, lo0 as u32, hi as u32, extra]);
+            let orig: Vec<u8> = std::slice::from_raw_parts(base as *const u8, len * 8).to_vec();
+            std::ptr::copy_nonoverlapping(saved.as_ptr(), base as *mut u8, len * 8);
+            let r = qs32(arr as usize, lo, hi, extra);
+            *out = [r.0, r.1, r.2];
+            let mine = std::slice::from_raw_parts(base as *const u8, len * 8);
+            if mine != &orig[..] {
+                S_Q32.mismatch();
+                std::ptr::copy_nonoverlapping(orig.as_ptr(), base as *mut u8, len * 8);
+            }
         } else {
-            qs32(arr as usize, lo, hi);
+            let r = qs32(arr as usize, lo, hi, extra);
+            *out = [r.0, r.1, r.2];
         }
     }
 }
 
-extern "C" fn qsort64_rs(arr: u32, lo: i32, hi: i32, extra: u32) {
+extern "C" fn qsort64_rs(args: *mut u32, out: *mut [u32; 3]) {
     unsafe {
-        if S_Q64.tick() {
-            sort_shadow(&S_Q64, qs64, arr, lo, hi, extra);
+        let (arr, hi, extra) = (*args, *args.add(2) as i32, *args.add(3));
+        let lo0 = *args.add(1) as i32;
+        let lo = &mut *(args.add(1) as *mut i32);
+        if S_Q64.tick() && sort_shadow_ok(lo0, hi) {
+            let len = (hi as i64 - lo0 as i64 + 1) as usize;
+            let base = at(arr as usize, lo0);
+            let saved: Vec<u8> = std::slice::from_raw_parts(base as *const u8, len * 8).to_vec();
+            call_regs(S_Q64.orig.load(Ordering::Relaxed), 0, 0, 0, 0, 0, &[arr, lo0 as u32, hi as u32, extra]);
+            let orig: Vec<u8> = std::slice::from_raw_parts(base as *const u8, len * 8).to_vec();
+            std::ptr::copy_nonoverlapping(saved.as_ptr(), base as *mut u8, len * 8);
+            let r = qs64(arr as usize, lo, hi, extra);
+            *out = [r.0, r.1, r.2];
+            let mine = std::slice::from_raw_parts(base as *const u8, len * 8);
+            if mine != &orig[..] {
+                S_Q64.mismatch();
+                std::ptr::copy_nonoverlapping(orig.as_ptr(), base as *mut u8, len * 8);
+            }
         } else {
-            qs64(arr as usize, lo, hi);
+            let r = qs64(arr as usize, lo, hi, extra);
+            *out = [r.0, r.1, r.2];
         }
     }
 }
+
+macro_rules! sort_thunk {
+    ($name:ident, $f:ident) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            std::arch::naked_asm!(
+                "sub esp, 12",
+                "sub esp, 128",
+                "movups xmmword ptr [esp], xmm0",
+                "movups xmmword ptr [esp + 16], xmm1",
+                "movups xmmword ptr [esp + 32], xmm2",
+                "movups xmmword ptr [esp + 48], xmm3",
+                "movups xmmword ptr [esp + 64], xmm4",
+                "movups xmmword ptr [esp + 80], xmm5",
+                "movups xmmword ptr [esp + 96], xmm6",
+                "movups xmmword ptr [esp + 112], xmm7",
+                "lea eax, [esp + 128]",
+                "lea ecx, [esp + 144]",
+                "push eax",
+                "push ecx",
+                "call {f}",
+                "add esp, 8",
+                "movups xmm0, xmmword ptr [esp]",
+                "movups xmm1, xmmword ptr [esp + 16]",
+                "movups xmm2, xmmword ptr [esp + 32]",
+                "movups xmm3, xmmword ptr [esp + 48]",
+                "movups xmm4, xmmword ptr [esp + 64]",
+                "movups xmm5, xmmword ptr [esp + 80]",
+                "movups xmm6, xmmword ptr [esp + 96]",
+                "movups xmm7, xmmword ptr [esp + 112]",
+                "mov eax, [esp + 128]", "mov ecx, [esp + 132]", "mov edx, [esp + 136]",
+                "add esp, 140",
+                "ret",
+                f = sym $f,
+            )
+        }
+    };
+}
+sort_thunk!(qsort32_thunk, qsort32_rs);
+sort_thunk!(qsort64_thunk, qsort64_rs);
 
 // =================================================================================================
 // 4. rig_bone_matrices_transpose_to_palette (0xCE4A40): ECX = rig, stack &dst (callee pops, ret 4).
@@ -621,13 +976,16 @@ fn quiet(v: u32) -> u32 {
     if (v & 0x7FFF_FFFF) > 0x7F80_0000 { v | 0x0040_0000 } else { v }
 }
 
+/// Returns the registers the original leaves: (EAX, ECX, EDX). With no bones to process (n <= 0) EAX =
+/// the first source pointer, ECX = the caller's ECX (the rig) and EDX = 0; otherwise EAX = src +
+/// 0x30 per bone, ECX = dst + 8 + 0x30 per bone and EDX = the bone count walked.
 #[inline(always)]
-unsafe fn rig_core(rig: usize, dst: usize) {
+unsafe fn rig_core(rig: usize, dst: usize) -> (u32, u32, u32) {
     unsafe {
         let src0 = rd(rig) as usize;
         let ctx = rd(rig + 0x228) as usize;
         if (rd(ctx + 4) as i32) <= 0 {
-            return;
+            return (src0 as u32, rig as u32, 0);
         }
         let mut s = src0;
         let mut w = ctx + 0x108;
@@ -656,31 +1014,35 @@ unsafe fn rig_core(rig: usize, dst: usize) {
                 break;
             }
         }
+        (s as u32, (d as u32).wrapping_add(8), i as u32)
     }
 }
 
-extern "C" fn rig_rs(rig: u32, dst: u32) {
+extern "C" fn rig_rs(rig: u32, dst: u32, out: *mut [u32; 3]) {
     unsafe {
         if S_RIG.tick() {
             let ctx = rd(rig as usize + 0x228) as usize;
             let n = rd(ctx + 4) as i32;
             let len = if n > 0 { n as usize * 0x30 } else { 0 };
             if len == 0 || len > SHADOW_BYTES {
-                rig_core(rig as usize, dst as usize);
+                let (a, c, d) = rig_core(rig as usize, dst as usize);
+                *out = [a, c, d];
                 return;
             }
             let saved: Vec<u8> = std::slice::from_raw_parts(dst as *const u8, len).to_vec();
             call_regs(S_RIG.orig.load(Ordering::Relaxed), 0, rig, 0, 0, 0, &[dst]);
             let orig: Vec<u8> = std::slice::from_raw_parts(dst as *const u8, len).to_vec();
             std::ptr::copy_nonoverlapping(saved.as_ptr(), dst as *mut u8, len);
-            rig_core(rig as usize, dst as usize);
+            let (a, c, d) = rig_core(rig as usize, dst as usize);
+            *out = [a, c, d];
             let mine = std::slice::from_raw_parts(dst as *const u8, len);
             if mine != &orig[..] {
                 S_RIG.mismatch();
                 std::ptr::copy_nonoverlapping(orig.as_ptr(), dst as *mut u8, len);
             }
         } else {
-            rig_core(rig as usize, dst as usize);
+            let (a, c, d) = rig_core(rig as usize, dst as usize);
+            *out = [a, c, d];
         }
     }
 }
@@ -688,9 +1050,14 @@ extern "C" fn rig_rs(rig: u32, dst: u32) {
 #[unsafe(naked)]
 extern "C" fn rig_thunk() {
     std::arch::naked_asm!(
-        "push dword ptr [esp + 4]", "push ecx",
+        "sub esp, 12",
+        "lea edx, [esp]",
+        "push edx",
+        "push dword ptr [esp + 20]", "push ecx",
         "call {f}",
-        "add esp, 8",
+        "add esp, 12",
+        "mov eax, [esp]", "mov ecx, [esp + 4]", "mov edx, [esp + 8]",
+        "add esp, 12",
         "ret 4",
         f = sym rig_rs,
     )
@@ -707,8 +1074,10 @@ extern "C" fn rig_thunk() {
 // child_a. A child number of 0 ends the walk: 1 from child_b, 0 from child_a; otherwise the next
 // node is nodes + child*6.
 
+/// Returns (EAX = 0 / 1, the node ECX ends on, the last `dist` bits left in the argument slot, the
+/// nodes base EDX holds). XMM0 ends as the point's z (a `movss` load, upper lanes 0).
 #[inline(always)]
-unsafe fn bsp_core(tree: usize, pt: usize, margin: u32) -> u32 {
+unsafe fn bsp_core(tree: usize, pt: usize, margin: u32) -> (u32, u32, u32, u32) {
     unsafe {
         let nm = f32::from_bits(0x8000_0000) - f32::from_bits(margin);
         let (py, px, pz) = (rf64(pt + 4), rf64(pt), rf64(pt + 8));
@@ -717,27 +1086,36 @@ unsafe fn bsp_core(tree: usize, pt: usize, margin: u32) -> u32 {
         let mut node = nodes;
         loop {
             let pl = planes.wrapping_add((rw(node) as usize) << 4);
-            let s = ((rf64(pl + 4) * py + rf64(pl) * px) + rf64(pl + 8) * pz) as f32;
-            let dist = (s as f64 + rf64(pl + 0x0C)) as f32;
+            let s = xadd(xadd(xmul(rf64(pl + 4), py), xmul(rf64(pl), px)), xmul(rf64(pl + 8), pz)) as f32;
+            let dist = xadd(s as f64, rf64(pl + 0x0C)) as f32;
             let (c, ret) = if !(nm > dist) { (rw(node + 4), 1) } else { (rw(node + 2), 0) };
             if c == 0 {
-                return ret;
+                return (ret, node as u32, dist.to_bits(), nodes as u32);
             }
             node = nodes.wrapping_add(c as usize * 6);
         }
     }
 }
 
-extern "C" fn bsp_rs(tree: u32, pt: u32, margin: u32) -> u32 {
+/// `blk`: the saved XMM0-7 (32 dwords), then ECX and EDX as dwords 32 and 33.
+extern "C" fn bsp_rs(tree: u32, pt: u32, slot: *mut u32, blk: *mut u32) -> u32 {
     unsafe {
-        let r = bsp_core(tree as usize, pt as usize, margin);
+        let margin = *slot;
+        let (mut r, node, dist, nodes) = bsp_core(tree as usize, pt as usize, margin);
         if S_BSP.tick() {
             let o = call_regs(S_BSP.orig.load(Ordering::Relaxed), pt, tree, 0, 0, 0, &[margin]);
             if o != r {
                 S_BSP.mismatch();
-                return o;
+                r = o;
             }
         }
+        *slot = dist;
+        *blk = rd(pt as usize + 8);
+        *blk.add(1) = 0;
+        *blk.add(2) = 0;
+        *blk.add(3) = 0;
+        *blk.add(32) = node;
+        *blk.add(33) = nodes;
         r
     }
 }
@@ -745,9 +1123,33 @@ extern "C" fn bsp_rs(tree: u32, pt: u32, margin: u32) -> u32 {
 #[unsafe(naked)]
 extern "C" fn bsp_thunk() {
     std::arch::naked_asm!(
-        "push dword ptr [esp + 4]", "push eax", "push ecx",
+        "sub esp, 144",
+        "movups xmmword ptr [esp], xmm0",
+        "movups xmmword ptr [esp + 16], xmm1",
+        "movups xmmword ptr [esp + 32], xmm2",
+        "movups xmmword ptr [esp + 48], xmm3",
+        "movups xmmword ptr [esp + 64], xmm4",
+        "movups xmmword ptr [esp + 80], xmm5",
+        "movups xmmword ptr [esp + 96], xmm6",
+        "movups xmmword ptr [esp + 112], xmm7",
+        "lea edx, [esp]",
+        "push edx",
+        "lea edx, [esp + 152]",
+        "push edx",
+        "push eax", "push ecx",
         "call {f}",
-        "add esp, 12",
+        "add esp, 16",
+        "movups xmm0, xmmword ptr [esp]",
+        "movups xmm1, xmmword ptr [esp + 16]",
+        "movups xmm2, xmmword ptr [esp + 32]",
+        "movups xmm3, xmmword ptr [esp + 48]",
+        "movups xmm4, xmmword ptr [esp + 64]",
+        "movups xmm5, xmmword ptr [esp + 80]",
+        "movups xmm6, xmmword ptr [esp + 96]",
+        "movups xmm7, xmmword ptr [esp + 112]",
+        "mov ecx, [esp + 128]",
+        "mov edx, [esp + 132]",
+        "add esp, 144",
         "ret",
         f = sym bsp_rs,
     )
@@ -759,37 +1161,43 @@ extern "C" fn bsp_thunk() {
 //    ESI / EDI preserved; ECX / EDX end advanced (not reproduced).
 // =================================================================================================
 
+/// Returns (result, bytes walked): ECX / EDX end advanced by the number of bytes that compared equal.
 #[inline(always)]
-unsafe fn memcmp_core(mut len: u32, mut a: usize, mut b: usize) -> u32 {
+unsafe fn memcmp_core(mut len: u32, mut a: usize, mut b: usize) -> (u32, u32) {
     unsafe {
+        let mut moved = 0u32;
         while len >= 4 {
             let x = std::ptr::read_unaligned(b as *const u32);
             let y = std::ptr::read_unaligned(a as *const u32);
             if x != y {
                 let sh = (x ^ y).trailing_zeros() & !7;
-                return if ((x >> sh) & 0xFF) > ((y >> sh) & 0xFF) { 1 } else { 0xFFFF_FFFF };
+                let r = if ((x >> sh) & 0xFF) > ((y >> sh) & 0xFF) { 1 } else { 0xFFFF_FFFF };
+                return (r, moved + sh / 8);
             }
             len -= 4;
             a += 4;
             b += 4;
+            moved += 4;
         }
         while len != 0 {
             let x = *(b as *const u8);
             let y = *(a as *const u8);
             if x != y {
-                return if x > y { 1 } else { 0xFFFF_FFFF };
+                return (if x > y { 1 } else { 0xFFFF_FFFF }, moved);
             }
             len -= 1;
             a += 1;
             b += 1;
+            moved += 1;
         }
-        0
+        (0, moved)
     }
 }
 
-extern "C" fn memcmp_rs(len: u32, a: u32, b: u32) -> u32 {
+extern "C" fn memcmp_rs(len: u32, a: u32, b: u32, out: *mut [u32; 2]) -> u32 {
     unsafe {
-        let r = memcmp_core(len, a as usize, b as usize);
+        let (r, moved) = memcmp_core(len, a as usize, b as usize);
+        *out = [a.wrapping_add(moved), b.wrapping_add(moved)];
         if S_MEMCMP.tick() {
             let o = call_regs(S_MEMCMP.orig.load(Ordering::Relaxed), len, a, 0, 0, 0, &[b]);
             if o != r {
@@ -804,9 +1212,15 @@ extern "C" fn memcmp_rs(len: u32, a: u32, b: u32) -> u32 {
 #[unsafe(naked)]
 extern "C" fn memcmp_thunk() {
     std::arch::naked_asm!(
-        "push dword ptr [esp + 4]", "push ecx", "push eax",
+        "sub esp, 8",
+        "lea edx, [esp]",
+        "push edx",
+        "push dword ptr [esp + 16]", "push ecx", "push eax",
         "call {f}",
-        "add esp, 12",
+        "add esp, 16",
+        "mov ecx, [esp]",
+        "mov edx, [esp + 4]",
+        "add esp, 8",
         "ret",
         f = sym memcmp_rs,
     )
@@ -860,9 +1274,14 @@ struct SegOut {
     st0: f64,
     eax: u32,
     ecx: u32,
+    edx: u32,
+    has: u32,
 }
 
-unsafe fn seg_core(e: usize, s: usize, outt: usize, b: usize, slot: *mut u32) -> SegOut {
+/// `xs` points at the saved XMM0-7 (32 dwords): the original leaves XMM0 = the clamped t (or 0.5 on
+/// the degenerate path) and, when t > 0 (ordered), XMM1 = t; all through `movss` from memory, so the
+/// upper lanes are zero.
+unsafe fn seg_core(e: usize, s: usize, outt: usize, b: usize, slot: *mut u32, xs: *mut u32, tail: &[u32; 8]) -> SegOut {
     unsafe {
         let bz = rf64(b + 8) as f32 as f64;
         let by = rf64(b + 4) as f32 as f64;
@@ -870,29 +1289,33 @@ unsafe fn seg_core(e: usize, s: usize, outt: usize, b: usize, slot: *mut u32) ->
         let ax = rf64(s);
         let ay = rf64(s + 4);
         let az = rf64(s + 8);
-        let dx = (bx - ax) as f32;
-        let dy = (by - ay) as f32;
-        let dz = (bz - az) as f32;
-        let qx = (rf64(e) - ax) as f32;
-        let qy = (rf64(e + 4) - ay) as f32;
-        let qz = (rf64(e + 8) - az) as f32;
+        let dx = xsub(bx, ax) as f32;
+        let dy = xsub(by, ay) as f32;
+        let dz = xsub(bz, az) as f32;
+        let qx = xsub(rf64(e), ax) as f32;
+        let qy = xsub(rf64(e + 4), ay) as f32;
+        let qz = xsub(rf64(e + 8), az) as f32;
         let (qx, qy, qz) = (qx as f64, qy as f64, qz as f64);
-        let dot = ((qx * qx + qy * qy) + qz * qz) as f32;
+        let dot = xadd(xadd(xmul(qx, qx), xmul(qy, qy)), xmul(qz, qz)) as f32;
         if (dot as f64) < SEG_EPS {
             *slot = dot.to_bits();
-            wd(outt, degen_t());
-            let mut r = 0f64;
-            // ECX = &B, EAX = &S, callee returns the f32 on ST0
+            let half = degen_t();
+            wd(outt, half);
+            *xs = half;
+            *xs.add(1) = 0;
+            *xs.add(2) = 0;
+            *xs.add(3) = 0;
+            // the tail `jmp 0xBDEA30`: ECX = &B, EAX = &S, EDX = S as on entry, the caller's stack
+            // words (the slot now holds `dot`) above the return address
+            let mut args = *tail;
+            args[0] = dot.to_bits();
+            let mut r = R7 { eax: s as u32, ecx: b as u32, edx: s as u32, ..R7::default() };
             let f = dist_sq_fn();
-            std::arch::asm!(
-                "push edi", "call {f}", "pop edi", "fstp qword ptr [edi]",
-                f = in(reg) f, in("edi") &mut r as *mut f64, in("eax") s, in("ecx") b,
-                clobber_abi("C"),
-            );
-            return SegOut { st0: r, eax: s as u32, ecx: b as u32 };
+            let (st0, has) = call_all2(f, &mut r, &args, true);
+            return SegOut { st0, eax: r.eax, ecx: r.ecx, edx: r.edx, has: has as u32 };
         }
-        let tn = ((qx * dx as f64 + qy * dy as f64) + qz * dz as f64) as f32;
-        let t = (tn as f64 / dot as f64) as f32;
+        let tn = xadd(xadd(xmul(qx, dx as f64), xmul(qy, dy as f64)), xmul(qz, dz as f64)) as f32;
+        let t = xdiv(tn as f64, dot as f64) as f32;
         wf(outt, t);
         let tc = if !(t > 0.0) {
             0.0f32
@@ -901,26 +1324,37 @@ unsafe fn seg_core(e: usize, s: usize, outt: usize, b: usize, slot: *mut u32) ->
         } else {
             t
         };
+        *xs = tc.to_bits();
+        *xs.add(1) = 0;
+        *xs.add(2) = 0;
+        *xs.add(3) = 0;
+        if t > 0.0 {
+            *xs.add(4) = t.to_bits();
+            *xs.add(5) = 0;
+            *xs.add(6) = 0;
+            *xs.add(7) = 0;
+        }
         wf(outt, tc);
         let tcd = tc as f64;
-        let vx = (qx * tcd) as f32;
-        let vy = (qy * tcd) as f32;
-        let vz = (qz * tcd) as f32;
-        let cx = (ax + vx as f64) as f32;
-        let cy = (vy as f64 + rf64(s + 4)) as f32;
-        let cz = (rf64(s + 8) + vz as f64) as f32;
-        let ex = (cx as f64 - bx) as f32 as f64;
-        let ey = (cy as f64 - by) as f32 as f64;
-        let ez = (cz as f64 - bz) as f32 as f64;
-        let res = ((ex * ex + ey * ey) + ez * ez) as f32;
+        let vx = xmul(qx, tcd) as f32;
+        let vy = xmul(qy, tcd) as f32;
+        let vz = xmul(qz, tcd) as f32;
+        let cx = xadd(ax, vx as f64) as f32;
+        let cy = xadd(vy as f64, rf64(s + 4)) as f32;
+        let cz = xadd(rf64(s + 8), vz as f64) as f32;
+        let ex = xsub(cx as f64, bx) as f32 as f64;
+        let ey = xsub(cy as f64, by) as f32 as f64;
+        let ez = xsub(cz as f64, bz) as f32 as f64;
+        let res = xadd(xadd(xmul(ex, ex), xmul(ey, ey)), xmul(ez, ez)) as f32;
         *slot = res.to_bits();
-        SegOut { st0: res as f64, eax: e as u32, ecx: b as u32 }
+        SegOut { st0: res as f64, eax: e as u32, ecx: b as u32, edx: s as u32, has: 1 }
     }
 }
 
-extern "C" fn seg_rs(e: u32, s: u32, outt: u32, slot: *mut u32, out: *mut SegOut) {
+extern "C" fn seg_rs(e: u32, s: u32, outt: u32, slot: *mut u32, out: *mut SegOut, xs: *mut u32) {
     unsafe {
         let b = *slot as usize;
+        let tail = [*slot, *slot.add(1), *slot.add(2), *slot.add(3), *slot.add(4), *slot.add(5), *slot.add(6), *slot.add(7)];
         if S_SEG.tick() {
             let o = outt as usize;
             let saved = rd(o);
@@ -928,39 +1362,60 @@ extern "C" fn seg_rs(e: u32, s: u32, outt: u32, slot: *mut u32, out: *mut SegOut
             let ot = rd(o);
             wd(o, saved);
             let mut scratch = 0u32;
-            let r = seg_core(e as usize, s as usize, o, b, &mut scratch);
+            let r = seg_core(e as usize, s as usize, o, b, &mut scratch, xs, &tail);
             if r.st0.to_bits() != st0.to_bits() || rd(o) != ot {
                 S_SEG.mismatch();
                 wd(o, ot);
-                *out = SegOut { st0, eax: r.eax, ecx: r.ecx };
+                *out = SegOut { st0, eax: r.eax, ecx: r.ecx, edx: r.edx, has: r.has };
             } else {
                 *out = r;
             }
             *slot = scratch;
         } else {
-            *out = seg_core(e as usize, s as usize, outt as usize, b, slot);
+            *out = seg_core(e as usize, s as usize, outt as usize, b, slot, xs, &tail);
         }
     }
 }
 
-// Stack at entry: [esp] = return, [esp+4] = &B. SegOut lives in 16 bytes below it.
+// Stack at entry: [esp] = return, [esp+4] = &B. SegOut (24 bytes) and the saved XMM0-7 live below it.
 #[unsafe(naked)]
 extern "C" fn seg_thunk() {
     std::arch::naked_asm!(
-        "sub esp, 16",
-        "push edx",
-        "lea ecx, [esp + 4]",
+        "sub esp, 24",
+        "sub esp, 128",
+        "movups xmmword ptr [esp], xmm0",
+        "movups xmmword ptr [esp + 16], xmm1",
+        "movups xmmword ptr [esp + 32], xmm2",
+        "movups xmmword ptr [esp + 48], xmm3",
+        "movups xmmword ptr [esp + 64], xmm4",
+        "movups xmmword ptr [esp + 80], xmm5",
+        "movups xmmword ptr [esp + 96], xmm6",
+        "movups xmmword ptr [esp + 112], xmm7",
+        "lea ecx, [esp]",
         "push ecx",
-        "lea ecx, [esp + 28]",
+        "lea ecx, [esp + 132]",
+        "push ecx",
+        "lea ecx, [esp + 164]",
         "push ecx",
         "push esi", "push edx", "push eax",
         "call {f}",
-        "add esp, 20",
-        "pop edx",
-        "mov eax, [esp + 8]",
-        "mov ecx, [esp + 12]",
-        "fld qword ptr [esp]",
-        "add esp, 16",
+        "add esp, 24",
+        "movups xmm0, xmmword ptr [esp]",
+        "movups xmm1, xmmword ptr [esp + 16]",
+        "movups xmm2, xmmword ptr [esp + 32]",
+        "movups xmm3, xmmword ptr [esp + 48]",
+        "movups xmm4, xmmword ptr [esp + 64]",
+        "movups xmm5, xmmword ptr [esp + 80]",
+        "movups xmm6, xmmword ptr [esp + 96]",
+        "movups xmm7, xmmword ptr [esp + 112]",
+        "mov eax, [esp + 136]",
+        "mov ecx, [esp + 140]",
+        "mov edx, [esp + 144]",
+        "cmp dword ptr [esp + 148], 0",
+        "je 3f",
+        "fld qword ptr [esp + 128]",
+        "3:",
+        "add esp, 152",
         "ret",
         f = sym seg_rs,
     )
@@ -1002,7 +1457,7 @@ pub fn install() {
     if replace_pinned("aabb_transform_by_mat33_extents", 0xBF4C30, &B_AABB_XFORM, aabb_thunk as *const () as usize) {
         ok += 1;
     }
-    if replace_pinned("quicksort_pairs_u32_by_key", 0xBBC4E0, &B_QSORT_U32, qsort32_rs as *const () as usize) {
+    if replace_pinned("quicksort_pairs_u32_by_key", 0xBBC4E0, &B_QSORT_U32, qsort32_thunk as *const () as usize) {
         ok += 1;
     }
     if replace_pinned("rig_bone_matrices_transpose_to_palette", 0xCE4A40, &B_RIG_PALETTE, rig_thunk as *const () as usize) {
@@ -1011,7 +1466,7 @@ pub fn install() {
     if replace_pinned("bsp_point_in_volume", 0xBFD510, &B_BSP_POINT, bsp_thunk as *const () as usize) {
         ok += 1;
     }
-    if replace_pinned("quicksort_u64_pairs", 0xC5D160, &B_QSORT_U64, qsort64_rs as *const () as usize) {
+    if replace_pinned("quicksort_u64_pairs", 0xC5D160, &B_QSORT_U64, qsort64_thunk as *const () as usize) {
         ok += 1;
     }
     if replace_pinned("memcmp_regs", 0x4F4E60, &B_MEMCMP_REGS, memcmp_thunk as *const () as usize) {
@@ -1529,13 +1984,13 @@ mod tests {
     #[test]
     #[ignore = "needs the test exe linked at /BASE:0x10000000 (see the comment above)"]
     fn qsort32_matches_original() {
-        sort_test("quicksort_pairs_u32_by_key", |o| o.q32, qsort32_rs as *const () as usize, false);
+        sort_test("quicksort_pairs_u32_by_key", |o| o.q32, qsort32_thunk as *const () as usize, false);
     }
 
     #[test]
     #[ignore = "needs the test exe linked at /BASE:0x10000000 (see the comment above)"]
     fn qsort64_matches_original() {
-        sort_test("quicksort_u64_pairs", |o| o.q64, qsort64_rs as *const () as usize, true);
+        sort_test("quicksort_u64_pairs", |o| o.q64, qsort64_thunk as *const () as usize, true);
     }
 
     // --- 4. rig_bone_matrices_transpose_to_palette --------------------------------------------

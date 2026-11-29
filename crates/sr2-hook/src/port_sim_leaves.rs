@@ -450,6 +450,11 @@ unsafe fn non_scripted(h: u32) -> u32 {
 extern "C" fn non_scripted_entry(r: &mut Pushad, _: *const u32) {
     let p = *r;
     r.eax = checked_eax(NON_SCRIPTED, &p, 0, unsafe { non_scripted(p.ecx) });
+    // `setne cl; sub ecx, 1` once the handle resolved to a human: ECX = 0 unless the kind byte is 2
+    let o = unsafe { resolve_human(p.ecx) };
+    if o != 0 {
+        r.ecx = if unsafe { rb(o as usize + 0x3CC) } != 2 { 0 } else { u32::MAX };
+    }
 }
 regs_thunk!(non_scripted_thunk, non_scripted_entry);
 
@@ -459,7 +464,9 @@ const HUMAN_IS_DEAD: usize = 0x0098_5630; // cdecl (human) -> AL
 
 /// The live human of the handle when +0x80 has none of 0xB, (if asked) human_is_dead says no,
 /// +0x80 bit 4 is clear (the +0x80 read from before that call) and +0xC8 has 0x400000.
-unsafe fn active(h: u32, require_alive: u32) -> u32 {
+/// human_is_dead is called with the registers the original has (EAX = the handle, ECX = the slot
+/// offset, EBX = +0x80, ESI = the human); ECX / EDX then end as that callee leaves them.
+unsafe fn active(h: u32, require_alive: u32, p: &Pushad, r: &mut Pushad) -> u32 {
     unsafe {
         let o = resolve_human(h);
         if o == 0 {
@@ -469,8 +476,14 @@ unsafe fn active(h: u32, require_alive: u32) -> u32 {
         if f & 0xB != 0 {
             return 0;
         }
-        if require_alive as u8 != 0 && call_regs(HUMAN_IS_DEAD, 0, 0, 0, 0, 0, &[o]) as u8 != 0 {
-            return 0;
+        if require_alive as u8 != 0 {
+            let mut g = CRegs { eax: h, ecx: (h & 0xFFF) << 4, edx: p.edx, ebx: f, esi: o, edi: p.edi, ebp: p.ebp };
+            call_all(HUMAN_IS_DEAD, &mut g, &[o], false);
+            r.ecx = g.ecx;
+            r.edx = g.edx;
+            if g.eax as u8 != 0 {
+                return 0;
+            }
         }
         if f & 0x10 != 0 || rd(o as usize + 0xC8) & 0x40_0000 == 0 {
             return 0;
@@ -482,10 +495,11 @@ unsafe fn active(h: u32, require_alive: u32) -> u32 {
 extern "C" fn active_entry(r: &mut Pushad, args: *const u32) {
     let p = *r;
     let arg = unsafe { *args };
-    r.eax = checked_eax(ACTIVE, &p, arg, unsafe { active(p.eax, arg) });
     if p.eax != 0 {
         r.ecx = (p.eax & 0xFFF) << 4; // the slot offset the lookup left in ECX
     }
+    let ours = unsafe { active(p.eax, arg, &p, r) };
+    r.eax = checked_eax(ACTIVE, &p, arg, ours);
 }
 regs_thunk!(active_thunk, active_entry);
 
@@ -666,13 +680,41 @@ unsafe fn velocity(v: u32, out: u32) -> u32 {
     }
 }
 
+const STACK_COOKIE: usize = 0x00E8_0B50;
+const CHECK_COOKIE: usize = 0x00C9_604F;
+
+/// What the original leaves after the work: XMM0 = the aligned 16-byte load at body + 0x1A0 on the full-vehicle
+/// path (`movaps`; faults when misaligned), then the stack-cookie check (ECX = the cookie) whose registers are
+/// the function's.
+unsafe fn velocity_tail(r: &mut Pushad, p: &Pushad, out: u32) {
+    unsafe {
+        let full = rb(p.ecx as usize + 0x84D8) == 1;
+        let mut edx = rd(0x0252_A6D4);
+        if full {
+            let b = rd(p.ecx as usize + 0x554) as usize + 0x1A0;
+            let x = std::arch::x86::_mm_load_ps(b as *const f32);
+            let xs = (r as *mut Pushad as *mut std::arch::x86::__m128).sub(8);
+            *xs = x;
+            edx = rd(p.ecx as usize + 0x554);
+        }
+        let mut g = CRegs { eax: out, ecx: rd(STACK_COOKIE), edx, ebx: p.ebx, esi: p.esi, edi: p.edi, ebp: p.ebp };
+        call_all(CHECK_COOKIE, &mut g, &[], false);
+        r.eax = g.eax;
+        r.ecx = g.ecx;
+        r.edx = g.edx;
+    }
+}
+
 /// Shadow: the original and the Rust version each write into a scratch vector; the chosen one is
 /// then copied to the caller's.
 extern "C" fn velocity_entry(r: &mut Pushad, args: *const u32) {
     let p = *r;
     let out = unsafe { *args };
     let Some((n, orig)) = shadowing(VELOCITY) else {
-        r.eax = unsafe { velocity(p.ecx, out) };
+        unsafe {
+            velocity(p.ecx, out);
+            velocity_tail(r, &p, out);
+        }
         return;
     };
     let mut theirs = [0xDEAD_BEEFu32; 4];
@@ -683,8 +725,10 @@ extern "C" fn velocity_entry(r: &mut Pushad, args: *const u32) {
         mismatch(VELOCITY, n, format!("vehicle {:#x}: original {theirs:x?}, Rust {ours:x?}", p.ecx));
         ours = theirs;
     }
-    unsafe { copy_dwords(out as usize, ours.as_ptr() as usize, 3) };
-    r.eax = out;
+    unsafe {
+        copy_dwords(out as usize, ours.as_ptr() as usize, 3);
+        velocity_tail(r, &p, out);
+    }
 }
 regs_thunk!(velocity_thunk, velocity_entry);
 
@@ -1022,21 +1066,35 @@ const PARKED_SPAWN_UPDATE: usize = 0x0094_8770; // cdecl (0)
 /// The copy's five step calls (offsets in the body), pointed at the recording stubs.
 const PARKED_STEP_CALLS: [usize; 5] = [0x22, 0x27, 0x2C, 0x31, 0x38];
 
-/// Not while 0x9E1EA0(EAX = local player) says so, nor while any of the six flags is clear.
-unsafe fn parked_should_run() -> bool {
+/// Not while 0x9E1EA0(EAX = local player) says so, nor while any of the six flags is clear. Returns
+/// whether the steps run and the registers (EAX / EDX) the original has by then; ECX is restored.
+unsafe fn parked_should_run(p: &Pushad) -> (bool, CRegs) {
     unsafe {
-        if call_regs(PLAYER_IN_SPECIAL_VEHICLE, rd(LOCAL_PLAYER), 0, 0, 0, 0, &[]) as u8 != 0 {
-            return false;
+        let mut g = CRegs { eax: rd(LOCAL_PLAYER), ecx: p.ecx, edx: p.edx, ebx: p.ebx, esi: p.esi, edi: p.edi, ebp: p.ebp };
+        call_all(PLAYER_IN_SPECIAL_VEHICLE, &mut g, &[], false);
+        if g.eax as u8 != 0 {
+            return (false, g);
         }
-        (0..6).all(|i| rb(PARKED_FLAGS + i) != 0)
+        let mut i = 0usize;
+        while i < 6 {
+            if rb(PARKED_FLAGS + i) == 0 {
+                g.eax = i as u32;
+                return (false, g);
+            }
+            i += 1;
+        }
+        g.eax = 6;
+        (true, g)
     }
 }
 
-/// The steps take no register inputs (checked); the `lea ecx, [ecx]` at 0x94812D is padding.
-unsafe fn parked_run() {
+/// The steps take no register inputs (checked); each leaves what it leaves in EAX / ECX / EDX.
+unsafe fn parked_run(g: &mut CRegs) {
     unsafe {
-        calls(&PARKED_STEPS);
-        call_regs(PARKED_SPAWN_UPDATE, 0, 0, 0, 0, 0, &[0]);
+        for f in PARKED_STEPS {
+            call_all(f, g, &[], false);
+        }
+        call_all(PARKED_SPAWN_UPDATE, g, &[0], false);
     }
 }
 
@@ -1069,7 +1127,7 @@ const PARKED_STUBS: [extern "C" fn(); 5] = [parked_stub0, parked_stub1, parked_s
 /// original decided on a mismatch.
 extern "C" fn parked_entry(r: &mut Pushad, _: *const u32) {
     let p = *r;
-    let ours = unsafe { parked_should_run() };
+    let (ours, mut g) = unsafe { parked_should_run(&p) };
     let mut run = ours;
     if let Some((n, orig)) = shadowing(PARKED) {
         PARKED_TAPE.store(0, Ordering::Relaxed);
@@ -1081,8 +1139,10 @@ extern "C" fn parked_entry(r: &mut Pushad, _: *const u32) {
         }
     }
     if run {
-        unsafe { parked_run() };
+        unsafe { parked_run(&mut g) };
     }
+    r.eax = g.eax;
+    r.edx = g.edx;
 }
 regs_thunk!(parked_thunk, parked_entry);
 

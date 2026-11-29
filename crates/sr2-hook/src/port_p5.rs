@@ -3040,6 +3040,9 @@ static PORTS: &[Port] = &[
 pub fn install() {
     let mut ok = 0;
     for p in PORTS.iter() {
+        if crate::port_bindings5::lifted::LIFTED.iter().any(|l| l.1 == p.addr) {
+            continue;
+        }
         if replace_pinned(p.name, p.addr, p.body, p.thunk as usize) {
             ok += 1;
         }

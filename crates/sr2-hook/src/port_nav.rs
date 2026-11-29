@@ -759,28 +759,37 @@ regs_thunk!(cell_walkable_thunk, cell_walkable_entry);
 /// Null cell or `u16[cell + 0x2C] == 0xFFFF`: -1. Else nav_cell_locate (0xA02C10) with EAX = cell,
 /// ECX = &kind, EDX = &chunk, EDI = &idx and stack (&chunk, &kind), locals preset to 0xFFF / 1 / 0x7FFFF;
 /// AL == 0 gives -1, else `chunk << 20 | (kind & 1) << 19 | idx & 0x7FFFF`.
-unsafe fn cell_to_node_ref(cell: u32) -> u32 {
+unsafe fn cell_to_node_ref(cell: u32, p: &Pushad, g: &mut Regs) -> u32 {
     unsafe {
+        *g = Regs::of(p);
         if cell == 0 || (rd(cell as usize + 0x2C) & 0xFFFF) == 0xFFFF {
             return 0xFFFF_FFFF;
         }
         let mut t = [0xFFFu32, 1, 0x7FFFF]; // chunk, kind, idx
         let b = t.as_mut_ptr();
         let (pc, pk, pi) = (b as u32, b.add(1) as u32, b.add(2) as u32);
-        let al = call_regs(NAV_CELL_LOCATE, cell, pk, pc, 0, pi, &[pc, pk]) & 0xFF;
-        if al == 0 {
+        // The callee's ECX / EDX outputs stay in the registers on the failure path; the success
+        // path ends with ECX = (kind & 1) << 19 and EDX = chunk << 20.
+        *g = Regs { eax: cell, ecx: pk, edx: pc, ebx: p.ebx, esi: p.esi, edi: pi, ebp: p.ebp };
+        call_full4(NAV_CELL_LOCATE, g, [pc, pk, 0, 0]);
+        if g.eax & 0xFF == 0 {
             return 0xFFFF_FFFF;
         }
         let chunk = std::ptr::read_volatile(b);
         let kind = std::ptr::read_volatile(b.add(1));
         let idx = std::ptr::read_volatile(b.add(2));
+        g.ecx = (kind & 1) << 0x13;
+        g.edx = chunk << 0x14;
         (chunk << 0x14) | ((kind & 1) << 0x13) | (idx & 0x7FFFF)
     }
 }
 
 extern "C" fn cell_to_node_ref_entry(r: &mut Pushad, _: *const u32) {
     let p = *r;
-    r.eax = checked_eax(CELL_TO_NODE_REF, &p, unsafe { cell_to_node_ref(p.eax) });
+    let mut g = Regs::of(&p);
+    r.eax = checked_eax(CELL_TO_NODE_REF, &p, unsafe { cell_to_node_ref(p.eax, &p, &mut g) });
+    r.ecx = g.ecx;
+    r.edx = g.edx;
 }
 regs_thunk!(cell_to_node_ref_thunk, cell_to_node_ref_entry);
 
@@ -5234,13 +5243,17 @@ thunk4!(nav_tri_point_inside_thunk, nav_tri_point_inside_entry, eax);
 /// n = normalize(plane_normal(v0, v1, v2)) through the two game helpers, `d = f32(ny*v0y + nx*v0x + nz*v0z)`
 /// (summed in that order at 53 bits; the original leaves d in the argument slot, written back through `arg`),
 /// `t = f32(d * -1.0)`, and `point.y = f32(-((nz*pz + nx*px + t) / ny))`.
-unsafe fn nav_tri_height_at(tri: u32, pt: u32, arg: *mut u32) {
+unsafe fn nav_tri_height_at(tri: u32, pt: u32, arg: *mut u32, p: &Pushad, g: &mut Regs) {
     unsafe {
         let (v0, v1, v2) = (rd(tri as usize), rd(tri as usize + 4), rd(tri as usize + 8));
         let mut n = [0u32; 3];
         let np = n.as_mut_ptr() as u32;
-        call_regs(PLANE_NORMAL_ADDR, v2, v1, 0, np, 0, &[v0]);
-        call_regs(VEC3_NORMALIZE_ADDR, 0, 0, 0, np, 0, &[]);
+        // The original's registers at the two calls (EBX = point, EDI = v0); the callees' outputs
+        // (EAX / ECX / EDX) are what it returns with.
+        *g = Regs { eax: v2, ecx: v1, edx: p.edx, ebx: pt, esi: np, edi: v0, ebp: p.ebp };
+        call_full(PLANE_NORMAL_ADDR, g, v0, false);
+        g.esi = np;
+        call_full(VEC3_NORMALIZE_ADDR, g, 0, false);
         let (nx, ny, nz) = (f32::from_bits(n[0]) as f64, f32::from_bits(n[1]) as f64, f32::from_bits(n[2]) as f64);
         let (ax, ay, az) = (rf(v0 as usize) as f64, rf(v0 as usize + 4) as f64, rf(v0 as usize + 8) as f64);
         let p3 = (ny * ay + nx * ax) + az * nz;
@@ -5258,10 +5271,15 @@ extern "C" fn nav_tri_height_at_entry(r: &mut Pushad, args: *const u32) -> u32 {
     let p = *r;
     unsafe {
         let pt = *args;
-        shadow_gen(TRI_HEIGHT, &p, args, 1, 0, Rk::None, 0, || Some(vec![(pt as usize + 4, 4)]), || {
-            nav_tri_height_at(p.ecx, pt, args as *mut u32);
+        let mut g = Regs::of(&p);
+        let res = shadow_gen(TRI_HEIGHT, &p, args, 1, 0, Rk::None, 0, || Some(vec![(pt as usize + 4, 4)]), || {
+            nav_tri_height_at(p.ecx, pt, args as *mut u32, &p, &mut g);
             0
-        })
+        });
+        r.eax = g.eax;
+        r.ecx = g.ecx;
+        r.edx = g.edx;
+        res
     }
 }
 thunk4!(nav_tri_height_at_thunk, nav_tri_height_at_entry, eax);

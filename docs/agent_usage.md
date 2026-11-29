@@ -328,3 +328,34 @@ about 42 per agent. The fixer repaired the 12 older ports that failed the tail-c
 **Result: 17% of the 5-hour window and 2% of the week for 226 ports: about 13 ports per 1%, the same rate as the
 last round.** The count was capped by the lists (most agents finished or nearly finished theirs), not speed;
 the functions were larger (50-450 bytes), at about 7.6k tokens per port against 5.8k last round.
+
+### 2026-11-29: 13 Sonnet agents: 5 fix judge-FAIL ports, 7 port new functions, 1 fixes the vint wrapper
+
+Started right after a 5-hour reset. Fix lists: the 725 ports excluded for failing the judge, grouped by source file
+(141-147 each). New-port lists: all 846 remaining named functions of 16-300 bytes (about 121 each).
+
+| | 5-hour | Week |
+|---|---:|---:|
+| Before | 0% | 53% |
+| After the last agent | 79% | 63% |
+
+| Agent | Tokens | Result (agent's own judge) |
+|---|---:|---|
+| f1 (port_small_a: allocator overhead / init_default_pool) | 182k | 145 of 145 fixed |
+| f2 (port_tables, bindings5/2, p1-p7) | 612k | 127 PASS + 10 INC of 147; wrote an x86-to-Rust lifter for 77 ports |
+| f3 (bindings3/4, nav, vint2, s8) | 686k | 61 PASS + 1 INC of 143 |
+| f4 (small_game, render, physics, weapons_audio, shops, frame2) | 643k | 59 of 144 |
+| f5 (hot57a/b, camanim, render3/4, net, weather2, ...) | 710k | 47 of 141 |
+| vint (port_small_vint wrapper) | 131k | root cause found (marker scan); 156 PASS |
+| t1 | 418k | 68 new (66 PASS + 2 INC) |
+| t2 | 513k | 69 new (67 PASS + 2 INC) |
+| t3 | 254k | 70 new |
+| t4 | 407k | 89 new |
+| t5 | 442k | 60 new |
+| t6 | 372k | 50 new |
+| t7 | 418k | 87 new |
+| **Total** | **5.79M** | **453 fixed + 156 vint back + 493 new** (before the coordinator re-judge) |
+
+**Result: 79% of the 5-hour window and 10% of the week.** Fix agents on big files cost the most (600-700k each)
+and fixed 33-100% of their lists: the small allocator family was trivial, while the leftovers are large functions
+that need full register-by-register work. New-port agents finished about 60% of their lists each.

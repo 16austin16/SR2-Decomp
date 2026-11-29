@@ -227,7 +227,7 @@ extern "C" fn fade_mode_flag(flag: u32) {
 }
 
 #[unsafe(naked)]
-extern "C" fn fade_mode_flag_thunk() {
+extern "C" fn fade_mode_flag_thunk_old() {
     std::arch::naked_asm!("push ecx", "call {f}", "add esp, 4", "ret", f = sym fade_mode_flag)
 }
 
@@ -249,7 +249,7 @@ extern "C" fn global_constants_c8(v: u32) {
 }
 
 #[unsafe(naked)]
-extern "C" fn global_constants_c8_thunk() {
+extern "C" fn global_constants_c8_thunk_old() {
     std::arch::naked_asm!("push ecx", "call {f}", "add esp, 4", "ret", f = sym global_constants_c8)
 }
 
@@ -278,7 +278,7 @@ extern "C" fn sampler_state_push(sampler: u32, ty: u32, value: u32) {
 }
 
 #[unsafe(naked)]
-extern "C" fn sampler_state_push_thunk() {
+extern "C" fn sampler_state_push_thunk_old() {
     std::arch::naked_asm!(
         "push ecx",
         "push edx",
@@ -377,7 +377,7 @@ extern "C" fn find_by_hash_checked(hash: u32) -> u32 {
 }
 
 #[unsafe(naked)]
-extern "C" fn find_by_hash_thunk() {
+extern "C" fn find_by_hash_thunk_old() {
     std::arch::naked_asm!(
         "push ecx",
         "push edx",
@@ -444,7 +444,7 @@ extern "C" fn find_constant_checked(rec: u32, hash: u32) -> u32 {
 
 /// EAX = record, [esp + 4] = hash. ECX / EDX are written on every path of the original.
 #[unsafe(naked)]
-extern "C" fn find_constant_thunk() {
+extern "C" fn find_constant_thunk_old() {
     std::arch::naked_asm!(
         "push dword ptr [esp + 4]",
         "push eax",
@@ -585,7 +585,7 @@ extern "C" fn render_global_constants_update() {
     }
 }
 
-keep_ecx_edx!(render_global_constants_update_thunk, render_global_constants_update);
+keep_ecx_edx!(render_global_constants_update_thunk_old, render_global_constants_update);
 
 // --- the three light collectors of game_render_func step 3 ------------------------------------
 
@@ -626,9 +626,536 @@ extern "C" fn searchlights_lights_collect() {
     }
 }
 
-keep_ecx_edx!(vehicles_lights_collect_thunk, vehicles_lights_collect);
-keep_ecx_edx!(effect_objects_lights_collect_thunk, effect_objects_lights_collect);
-keep_ecx_edx!(searchlights_lights_collect_thunk, searchlights_lights_collect);
+keep_ecx_edx!(vehicles_lights_collect_thunk_old, vehicles_lights_collect);
+keep_ecx_edx!(effect_objects_lights_collect_thunk_old, effect_objects_lights_collect);
+keep_ecx_edx!(searchlights_lights_collect_thunk_old, searchlights_lights_collect);
+
+// --- register-exact ports (judge v3) ------------------------------------------------------------
+//
+// These run behind a `pushad` thunk that also keeps XMM0-7, and play the original's register effects on
+// the block (`RP`): every path leaves ECX / EDX / EAX as the original does, and callees get the live
+// registers through `rcx` (the callee's results come back into the block).
+
+/// What a thunk hands to its handler: XMM0-7, then the `pushad` block (lowest address first).
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+struct RP {
+    xmm: [[u32; 4]; 8],
+    edi: u32,
+    esi: u32,
+    ebp: u32,
+    esp: u32,
+    ebx: u32,
+    edx: u32,
+    ecx: u32,
+    eax: u32,
+}
+
+macro_rules! rthunk {
+    ($name:ident, $f:ident) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            std::arch::naked_asm!(
+                "pushad",
+                "sub esp, 128",
+                "movups xmmword ptr [esp], xmm0",
+                "movups xmmword ptr [esp + 16], xmm1",
+                "movups xmmword ptr [esp + 32], xmm2",
+                "movups xmmword ptr [esp + 48], xmm3",
+                "movups xmmword ptr [esp + 64], xmm4",
+                "movups xmmword ptr [esp + 80], xmm5",
+                "movups xmmword ptr [esp + 96], xmm6",
+                "movups xmmword ptr [esp + 112], xmm7",
+                "mov eax, esp",
+                "lea ecx, [esp + 164]",
+                "push ecx",
+                "push eax",
+                "call {f}",
+                "add esp, 8",
+                "movups xmm0, xmmword ptr [esp]",
+                "movups xmm1, xmmword ptr [esp + 16]",
+                "movups xmm2, xmmword ptr [esp + 32]",
+                "movups xmm3, xmmword ptr [esp + 48]",
+                "movups xmm4, xmmword ptr [esp + 64]",
+                "movups xmm5, xmmword ptr [esp + 80]",
+                "movups xmm6, xmmword ptr [esp + 96]",
+                "movups xmm7, xmmword ptr [esp + 112]",
+                "add esp, 128",
+                "popad",
+                "ret",
+                f = sym $f,
+            )
+        }
+    };
+}
+
+/// Stack words handed to a callee: its own arguments, then the original's frame above them.
+const RFW: usize = 12;
+
+/// `own` (top first), the original's return address, then the caller's own stack arguments.
+unsafe fn rfr(a: *const u32, own: &[u32]) -> [u32; RFW] {
+    let mut w = [0u32; RFW];
+    let mut n = 0;
+    for &v in own {
+        w[n] = v;
+        n += 1;
+    }
+    w[n] = unsafe { *a.sub(1) };
+    n += 1;
+    let mut i = 0;
+    while n < RFW {
+        w[n] = unsafe { *a.add(i) };
+        n += 1;
+        i += 1;
+    }
+    w
+}
+
+/// Call `f` with every register and XMM0-7 of `c` and the words `w`; the callee pops none of them. What the
+/// callee leaves goes back into `c`.
+unsafe fn rcx(f: usize, c: &mut RP, w: &[u32; RFW]) {
+    let blk: [u32; 3] = [f as u32, w.as_ptr() as u32, c as *mut RP as u32];
+    unsafe {
+        std::arch::asm!(
+            "push ebx", "push esi", "push edi", "push ebp",
+            "mov ebx, eax",
+            "push dword ptr [ebx + 8]",
+            "push dword ptr [ebx]",
+            "mov esi, [ebx + 4]",
+            "mov ecx, 12",
+            "2:",
+            "push dword ptr [esi + ecx*4 - 4]",
+            "dec ecx",
+            "jnz 2b",
+            "mov eax, [ebx + 8]",
+            "movups xmm0, [eax]", "movups xmm1, [eax + 16]", "movups xmm2, [eax + 32]", "movups xmm3, [eax + 48]",
+            "movups xmm4, [eax + 64]", "movups xmm5, [eax + 80]", "movups xmm6, [eax + 96]", "movups xmm7, [eax + 112]",
+            "mov edi, [eax + 128]", "mov esi, [eax + 132]", "mov ebp, [eax + 136]", "mov ebx, [eax + 144]",
+            "mov edx, [eax + 148]", "mov ecx, [eax + 152]", "mov eax, [eax + 156]",
+            "call dword ptr [esp + 48]",
+            "add esp, 48",
+            "push eax",
+            "mov eax, [esp + 8]",
+            "movups [eax], xmm0", "movups [eax + 16], xmm1", "movups [eax + 32], xmm2", "movups [eax + 48], xmm3",
+            "movups [eax + 64], xmm4", "movups [eax + 80], xmm5", "movups [eax + 96], xmm6", "movups [eax + 112], xmm7",
+            "mov [eax + 128], edi", "mov [eax + 132], esi", "mov [eax + 136], ebp", "mov [eax + 144], ebx",
+            "mov [eax + 148], edx", "mov [eax + 152], ecx",
+            "pop ecx",
+            "mov [eax + 156], ecx",
+            "add esp, 8",
+            "pop ebp", "pop edi", "pop esi", "pop ebx",
+            inout("eax") blk.as_ptr() => _,
+            out("ecx") _, out("edx") _,
+            clobber_abi("C"),
+        );
+    }
+}
+
+/// `fs:[0x2C]`.
+fn tls_ptr() -> u32 {
+    let tls: u32;
+    unsafe {
+        std::arch::asm!("mov {}, dword ptr fs:[0x2C]", out(reg) tls, options(nostack, readonly, preserves_flags));
+    }
+    tls
+}
+
+/// `mov eax, fs:[0x2C]; mov ecx, [eax]; mov eax, [ecx + 0x58]` on the block: EAX = the graphics context.
+unsafe fn load_ctx_eax_ecx(r: &mut RP) -> usize {
+    unsafe {
+        r.eax = tls_ptr();
+        r.ecx = rd(r.eax as usize);
+        r.eax = rd(r.ecx as usize + 0x58);
+        r.eax as usize
+    }
+}
+
+rthunk!(sampler_state_push_thunk, sampler_state_push_r);
+unsafe extern "C" fn sampler_state_push_r(r: &mut RP, a: *const u32) {
+    bump(SAMPLER_PUSH);
+    unsafe {
+        let (esi0, edi0) = (r.esi, r.edi);
+        r.esi = r.eax;
+        let c = load_ctx_eax_ecx(r);
+        if rd(c + 0x304) >= 0x40 {
+            r.esi = esi0;
+            return;
+        }
+        r.ecx = rd(c + 0x304);
+        r.edi = (c as u32).wrapping_add(r.ecx.wrapping_mul(12)).wrapping_add(4);
+        r.ecx = r.ecx.wrapping_add(1);
+        wd(c + 0x304, r.ecx);
+        r.eax = (r.esi << 4).wrapping_add(r.edx);
+        wd(r.edi as usize, r.esi);
+        wd(r.edi as usize + 4, r.edx);
+        r.ecx = rd((SAMPLER_CACHE as u32).wrapping_add(r.eax.wrapping_mul(4)) as usize);
+        wd(r.edi as usize + 8, r.ecx);
+        r.ecx = *a;
+        rcx(GFX_CMD_SET_SAMPLER_STATE, r, &rfr(a, &[edi0, esi0]));
+        r.edi = edi0;
+        r.esi = esi0;
+    }
+}
+
+rthunk!(find_by_hash_thunk, find_by_hash_r);
+unsafe extern "C" fn find_by_hash_r(r: &mut RP, _a: *const u32) {
+    bump(FIND_BY_HASH);
+    unsafe {
+        let hash = r.edx;
+        let mut i = hash & 0x1FF;
+        loop {
+            let slot = 0x0230_1CF8 + i as usize * 8;
+            r.eax = i;
+            r.ecx = slot as u32;
+            if rd(slot + 4) == 0xFFFF_FFFF {
+                r.eax = rd(0x0230_2CF8);
+                return;
+            }
+            if rd(slot) == hash {
+                r.eax = rd(slot + 4);
+                return;
+            }
+            i = (i + 1) & 0x1FF;
+        }
+    }
+}
+
+unsafe fn rd16s(p: usize) -> u32 {
+    unsafe { std::ptr::read_unaligned(p as *const i16) as i32 as u32 }
+}
+
+rthunk!(find_constant_thunk, find_constant_r);
+unsafe extern "C" fn find_constant_r(r: &mut RP, a: *const u32) {
+    bump(FIND_CONSTANT);
+    unsafe {
+        let (ebx0, esi0, edi0) = (r.ebx, r.esi, r.edi);
+        r.ebx = *a;
+        r.esi = r.eax;
+        r.ecx = rd16s(r.esi as usize + 0xC);
+        r.eax = 0;
+        if (r.ecx as i32) > 0 {
+            r.edi = rd(r.esi as usize + 0x20);
+            r.edx = r.edi;
+            loop {
+                if r.ebx == rd(r.edx as usize) {
+                    r.eax = rd16s(r.edi as usize + r.eax as usize * 8 + 4);
+                    r.ebx = ebx0;
+                    r.esi = esi0;
+                    r.edi = edi0;
+                    return;
+                }
+                r.eax = r.eax.wrapping_add(1);
+                r.edx = r.edx.wrapping_add(8);
+                if (r.eax as i32) >= (r.ecx as i32) {
+                    break;
+                }
+            }
+        }
+        r.edx = rd16s(r.esi as usize + 0xE);
+        r.eax = 0;
+        if (r.edx as i32) > 0 {
+            r.esi = rd(r.esi as usize + 0x24);
+            r.ecx = r.esi;
+            loop {
+                if r.ebx == rd(r.ecx as usize) {
+                    r.eax = rd16s(r.esi as usize + r.eax as usize * 8 + 4);
+                    r.ebx = ebx0;
+                    r.esi = esi0;
+                    r.edi = edi0;
+                    return;
+                }
+                r.eax = r.eax.wrapping_add(1);
+                r.ecx = r.ecx.wrapping_add(8);
+                if (r.eax as i32) >= (r.edx as i32) {
+                    break;
+                }
+            }
+        }
+        r.eax = 0xFFFF_FFFF;
+        r.ebx = ebx0;
+        r.esi = esi0;
+        r.edi = edi0;
+    }
+}
+
+/// The ring record both ps / vs constant writers emit at the write pointer.
+unsafe fn ring_rec(kind: u32, reg: u32, words: [u32; 4]) {
+    unsafe {
+        let p = rd(RING_WRITE) as usize;
+        wd(p, kind);
+        wd(p + 4, reg);
+        wd(p + 8, 1);
+        for (k, w) in words.iter().enumerate() {
+            wd(p + 0xC + k * 4, *w);
+        }
+        wd(RING_WRITE, (p as u32).wrapping_add(0x1C));
+    }
+}
+
+rthunk!(global_constants_c8_thunk, global_constants_c8_r);
+unsafe extern "C" fn global_constants_c8_r(r: &mut RP, _a: *const u32) {
+    bump(GLOBAL_C8);
+    unsafe {
+        let v = r.ecx as usize;
+        let c = rd(rd(tls_ptr() as usize) as usize + 0x58) as usize;
+        for k in 0..4 {
+            wd(c + 0x6A0 + k * 4, x87_pass(rd(v + k * 4)));
+        }
+        let w = [rd(c + 0x6A0), rd(c + 0x6A4), rd(c + 0x6A8), rd(c + 0x6AC)];
+        let p = rd(RING_WRITE);
+        ring_rec(6, 8, w);
+        ring_rec(7, 8, w);
+        r.ecx = p.wrapping_add(0x1C);
+        r.edx = w[2];
+        r.eax = w[3];
+    }
+}
+
+rthunk!(screen_size_constants_thunk, screen_size_constants_r);
+unsafe extern "C" fn screen_size_constants_r(r: &mut RP, a: *const u32) {
+    bump(SCREEN_SIZE);
+    unsafe {
+        let c = ctx();
+        let (w, h) = (x87_pass(*a), x87_pass(*a.add(1)));
+        wd(c + 0x670, w);
+        wd(c + 0x674, h);
+        wf(c + 0x678, 1.0f32 / f32::from_bits(w));
+        wf(c + 0x67C, 1.0f32 / f32::from_bits(h));
+        let words = [rd(c + 0x670), rd(c + 0x674), rd(c + 0x678), rd(c + 0x67C)];
+        let p = rd(RING_WRITE);
+        ring_rec(6, 9, words);
+        ring_rec(7, 9, words);
+        r.ecx = p.wrapping_add(0x1C);
+        r.edx = words[2];
+        r.eax = words[3];
+    }
+}
+
+rthunk!(reset_instance_fade_thunk, reset_instance_fade_r);
+unsafe extern "C" fn reset_instance_fade_r(r: &mut RP, a: *const u32) {
+    bump(RESET_FADE);
+    unsafe {
+        let c = ctx();
+        if (*a as u8) != 0 {
+            wb(c + 0x6E8, 1);
+            wf(c + 0x6E0, 1.0);
+            wf(c + 0x6EC, 1.0);
+        }
+        let x = if rb(c + 0x6E8) != 0 { 0.0f32 } else { 1.0 };
+        let p = rd(RING_WRITE);
+        ring_put(&[7, 4, 1, x.to_bits(), x87_pass(rd(c + 0x6EC)), 0, x87_pass(rd(c + 0x6E0))]);
+        r.eax = p;
+        r.ecx = x87_pass(rd(c + 0x6E0));
+        r.edx = 0;
+    }
+}
+
+rthunk!(fade_mode_flag_thunk, fade_mode_flag_r);
+unsafe extern "C" fn fade_mode_flag_r(r: &mut RP, _a: *const u32) {
+    bump(FADE_MODE);
+    unsafe {
+        let root = rd(tls_ptr() as usize);
+        let c = rd(root as usize + 0x58) as usize;
+        let flag = r.ecx as u8;
+        let changed = rb(c + 0x6E8) != flag;
+        wb(c + 0x6E8, flag);
+        r.eax = c as u32;
+        r.edx = (root & !0xFF) | changed as u32;
+        if changed {
+            let x = if flag != 0 { 0.0f32 } else { 1.0 };
+            let p = rd(RING_WRITE);
+            ring_put(&[7, 4, 1, x.to_bits(), x87_pass(rd(c + 0x6EC)), 0, x87_pass(rd(c + 0x6E0))]);
+            r.eax = p;
+            r.ecx = 0;
+            r.edx = x87_pass(rd(c + 0x6E0));
+        }
+    }
+}
+
+/// The ring record of a cached sampler state (see `sampler_set`) with the pointer it was written at, or None
+/// when the cache already held the value.
+unsafe fn sampler_set_p(s: u32, ty: u32, v: u32) -> Option<u32> {
+    unsafe {
+        let c = SAMPLER_CACHE + (s * 16 + ty) as usize * 4;
+        if rd(c) != v {
+            wd(c, v);
+            let p = rd(RING_WRITE);
+            ring_put(&[0x13, s, ty, v]);
+            return Some(p);
+        }
+        None
+    }
+}
+
+rthunk!(reset_sampler_states_thunk, reset_sampler_states_r);
+unsafe extern "C" fn reset_sampler_states_r(r: &mut RP, _a: *const u32) {
+    bump(RESET_SAMPLERS);
+    unsafe {
+        let aniso = rd(0x00E8_4A30);
+        for s in 0..15 {
+            sampler_set_p(s, 1, 1);
+            sampler_set_p(s, 2, 1);
+            sampler_set_p(s, 3, 1);
+            if (aniso as i32) > 0 {
+                sampler_set_p(s, 7, 1);
+                sampler_set_p(s, 5, 2);
+                sampler_set_p(s, 6, 3);
+                if aniso != 0xBAAD_F00D {
+                    sampler_set_p(s, 0xA, aniso);
+                }
+            } else {
+                sampler_set_p(s, 7, 1);
+                sampler_set_p(s, 5, 2);
+                sampler_set_p(s, 6, 2);
+            }
+        }
+        // after the loop EAX = the cache pointer, then the last record written by the sampler-15 sets
+        let mut last = 0x022F_56B8u32;
+        for (ty, v) in [(7u32, 0u32), (5, 1), (6, 1), (1, 3), (2, 3), (3, 3)] {
+            if let Some(p) = sampler_set_p(15, ty, v) {
+                last = p;
+            }
+        }
+        r.eax = last;
+        r.ecx = 0xF;
+        r.edx = 0x10;
+    }
+}
+
+/// `rcx` for a callee that returns on ST0 (popped as a qword).
+unsafe fn rcx_st0(f: usize, c: &mut RP, w: &[u32; RFW]) -> f64 {
+    let mut out = 0f64;
+    let blk: [u32; 4] = [f as u32, w.as_ptr() as u32, c as *mut RP as u32, &mut out as *mut f64 as u32];
+    unsafe {
+        std::arch::asm!(
+            "push ebx", "push esi", "push edi", "push ebp",
+            "mov ebx, eax",
+            "push dword ptr [ebx + 12]",
+            "push dword ptr [ebx + 8]",
+            "push dword ptr [ebx]",
+            "mov esi, [ebx + 4]",
+            "mov ecx, 12",
+            "2:",
+            "push dword ptr [esi + ecx*4 - 4]",
+            "dec ecx",
+            "jnz 2b",
+            "mov eax, [ebx + 8]",
+            "movups xmm0, [eax]", "movups xmm1, [eax + 16]", "movups xmm2, [eax + 32]", "movups xmm3, [eax + 48]",
+            "movups xmm4, [eax + 64]", "movups xmm5, [eax + 80]", "movups xmm6, [eax + 96]", "movups xmm7, [eax + 112]",
+            "mov edi, [eax + 128]", "mov esi, [eax + 132]", "mov ebp, [eax + 136]", "mov ebx, [eax + 144]",
+            "mov edx, [eax + 148]", "mov ecx, [eax + 152]", "mov eax, [eax + 156]",
+            "call dword ptr [esp + 48]",
+            "add esp, 48",
+            "push eax",
+            "mov eax, [esp + 12]",
+            "fstp qword ptr [eax]",
+            "mov eax, [esp + 8]",
+            "movups [eax], xmm0", "movups [eax + 16], xmm1", "movups [eax + 32], xmm2", "movups [eax + 48], xmm3",
+            "movups [eax + 64], xmm4", "movups [eax + 80], xmm5", "movups [eax + 96], xmm6", "movups [eax + 112], xmm7",
+            "mov [eax + 128], edi", "mov [eax + 132], esi", "mov [eax + 136], ebp", "mov [eax + 144], ebx",
+            "mov [eax + 148], edx", "mov [eax + 152], ecx",
+            "pop ecx",
+            "mov [eax + 156], ecx",
+            "add esp, 12",
+            "pop ebp", "pop edi", "pop esi", "pop ebx",
+            inout("eax") blk.as_ptr() => _,
+            out("ecx") _, out("edx") _,
+            clobber_abi("C"),
+        );
+    }
+    out
+}
+
+rthunk!(render_global_constants_update_thunk, render_global_constants_update_r);
+unsafe extern "C" fn render_global_constants_update_r(r: &mut RP, a: *const u32) {
+    bump(GLOBALS_UPDATE);
+    unsafe {
+        let ecx0 = r.ecx;
+        let t = rcx_st0(0x0052_3FA0, r, &rfr(a, &[ecx0]));
+        wf(0x0252_73C4, t as f32);
+        let t = rcx_st0(0x0052_3FF0, r, &rfr(a, &[ecx0]));
+        wf(0x0252_73C8, t as f32);
+        let arg = x87_pass(rd(0x0252_73C8));
+        let t = rcx_st0(0x004D_9230, r, &rfr(a, &[arg, ecx0]));
+        wf(0x0252_73CC, t as f32);
+        if rd(0x0252_7520) == 1 {
+            wd(0x0252_73D0, x87_pass(rd(0x00E9_852C)));
+        } else {
+            wf(0x0252_73D0, 1.0);
+        }
+        r.ecx = 0x0252_73C4;
+        rcx(0x00D1_A070, r, &rfr(a, &[ecx0]));
+        r.ecx = ecx0;
+    }
+}
+
+rthunk!(vehicles_lights_collect_thunk, vehicles_lights_collect_r);
+unsafe extern "C" fn vehicles_lights_collect_r(r: &mut RP, a: *const u32) {
+    bump(VEHICLE_LIGHTS);
+    unsafe {
+        let esi0 = r.esi;
+        for head in [0x022A_84E0usize, 0x022A_84D4] {
+            r.esi = rd(head);
+            if r.esi == 0 {
+                continue;
+            }
+            loop {
+                r.eax = r.esi;
+                rcx(0x00AD_89A0, r, &rfr(a, &[esi0]));
+                r.esi = rd(r.esi as usize + 0x84DC);
+                if r.esi == rd(head) || r.esi == 0 {
+                    break;
+                }
+            }
+        }
+        r.esi = esi0;
+    }
+}
+
+rthunk!(effect_objects_lights_collect_thunk, effect_objects_lights_collect_r);
+unsafe extern "C" fn effect_objects_lights_collect_r(r: &mut RP, a: *const u32) {
+    bump(EFFECT_LIGHTS);
+    unsafe {
+        let (esi0, edi0) = (r.esi, r.edi);
+        r.edi = rd(0x00F9_F684);
+        r.esi = r.edi;
+        if r.esi != 0 {
+            loop {
+                let o = r.esi;
+                rcx(0x0050_8750, r, &rfr(a, &[o, edi0, esi0]));
+                r.esi = rd(r.esi as usize + 0xB4);
+                if r.esi == r.edi || r.esi == 0 {
+                    break;
+                }
+            }
+        }
+        r.edi = edi0;
+        r.esi = esi0;
+    }
+}
+
+rthunk!(searchlights_lights_collect_thunk, searchlights_lights_collect_r);
+unsafe extern "C" fn searchlights_lights_collect_r(r: &mut RP, a: *const u32) {
+    bump(SEARCHLIGHT_LIGHTS);
+    unsafe {
+        let (esi0, edi0) = (r.esi, r.edi);
+        r.edi = rd(0x0215_E0C0);
+        r.esi = r.edi;
+        if r.edi != 0 {
+            loop {
+                r.eax = r.esi;
+                rcx(0x0095_4D50, r, &rfr(a, &[edi0, esi0]));
+                r.esi = rd(r.esi as usize + 0xB4);
+                if r.esi == r.edi || r.esi == 0 {
+                    break;
+                }
+            }
+        }
+        r.edi = edi0;
+        r.esi = esi0;
+    }
+}
 
 // --- install ----------------------------------------------------------------------------------
 
@@ -657,12 +1184,12 @@ pub fn install() {
     }
     let ports: [(usize, usize, &[u8], usize); 15] = [
         (TEX_RESET, 0x0052_11F0, &TEXTURE_CACHE_RESET_BODY, texture_cache_reset_thunk as extern "C" fn() as usize),
-        (SCREEN_SIZE, 0x00D1_A400, &SCREEN_SIZE_BODY, screen_size_constants as extern "C" fn(u32, u32) as usize),
-        (RESET_FADE, 0x00D1_A4D0, &RESET_FADE_BODY, reset_instance_fade as extern "C" fn(u32) as usize),
+        (SCREEN_SIZE, 0x00D1_A400, &SCREEN_SIZE_BODY, screen_size_constants_thunk as extern "C" fn() as usize),
+        (RESET_FADE, 0x00D1_A4D0, &RESET_FADE_BODY, reset_instance_fade_thunk as extern "C" fn() as usize),
         (FADE_MODE, 0x00D1_A6D0, &FADE_MODE_BODY, fade_mode_flag_thunk as extern "C" fn() as usize),
         (GLOBAL_C8, 0x00D1_A070, &GLOBAL_C8_BODY, global_constants_c8_thunk as extern "C" fn() as usize),
         (SAMPLER_PUSH, 0x00D1_7E20, &SAMPLER_PUSH_BODY, sampler_state_push_thunk as extern "C" fn() as usize),
-        (RESET_SAMPLERS, 0x00D1_74E0, &RESET_SAMPLERS_BODY, reset_sampler_states as extern "C" fn() as usize),
+        (RESET_SAMPLERS, 0x00D1_74E0, &RESET_SAMPLERS_BODY, reset_sampler_states_thunk as extern "C" fn() as usize),
         (FIND_BY_HASH, 0x00D1_9C60, &FIND_BY_HASH_BODY, find_by_hash_thunk as extern "C" fn() as usize),
         (FIND_CONSTANT, 0x00CF_4A40, &FIND_CONSTANT_BODY, find_constant_thunk as extern "C" fn() as usize),
         (HUD_WIDTH, 0x00D0_9B20, &HUD_WIDTH_BODY, hud_virtual_width_thunk as extern "C" fn() as usize),

@@ -2051,6 +2051,7 @@ unsafe fn shadow_send_ex(id: usize, p: &Pushad, args: [u32; 3], skip3: bool, liv
     }
 }
 
+#[allow(dead_code)]
 unsafe fn shadow_send(id: usize, p: &Pushad, args: [u32; 3], skip3: bool, ours: impl FnOnce() -> (u32, bool)) -> u32 {
     unsafe { shadow_send_ex(id, p, args, skip3, false, &[], ours) }
 }
@@ -2154,45 +2155,53 @@ port_thunk!(pool_state1_thunk, pool_state1_entry, POOL_STATE1, h_pool_state1);
 // thiscall(ECX = writer, buffer, &size) with EAX = the method, EDX = buffer, ESI = connection and
 // EDI the caller's. The send is 0x814670(buffer, size & 0xFFFF, 0, 0) with ESI = connection.
 
-unsafe fn join_body(p: &Pushad, obj: u32, ty: u8, flag: usize, slot: usize) -> (u32, bool) {
-    unsafe {
-        let mut buf = [0u8; 0x51C];
-        buf[0] = ty;
-        let mut size: u32 = if rb(flag) == 0 { 3 } else { 4 };
-        let w = rd(obj as usize + 0xC);
-        let f = vslot(w, slot);
-        let bp = buf.as_mut_ptr() as u32;
-        call_regs(f, f as u32, w, bp, p.ecx, p.edi, &[bp, &mut size as *mut u32 as u32]);
-        let sz = size & 0xFFFF;
-        let len = (size.wrapping_sub(3) & 0xFFFF) as u16;
-        buf[1..3].copy_from_slice(&len.to_le_bytes());
-        (send_conn(p.ecx, &mut buf, sz, 0, 0), true)
-    }
-}
-
-unsafe fn h_join(id: usize, r: &mut Pushad, a: *const u32, ty: u8, flag: usize, slot: usize) {
+/// The packet buffer lives at the original's address (entry ESP - 0x520, the thunk reserves the frame) with the
+/// size word just below it; the writer is called through the object's vtable with the registers the original has
+/// (EAX = method, ECX = writer, EDX = buffer, ESI = connection), then the packet goes out through 0x814670 (ECX =
+/// size - 3, EDX = size & 0xFFFF, EAX = buffer) and the stack cookie is checked.
+unsafe fn h_join(r: &mut Pushad, a: *const u32, ty: u8, flag: usize, slot: usize) {
     unsafe {
         let p = *r;
+        let buf = frame_buf(a);
+        let size_p = (buf as usize).wrapping_sub(4) as *mut u32;
         let obj = *a;
-        r.eax = shadow_send(id, &p, [obj, 0, 0], rb(flag) != 0, || join_body(&p, obj, ty, flag, slot));
+        let h = if rb(flag) == 0 { 3u32 } else { 4 };
+        *buf = ty;
+        *size_p = h;
+        let w = rd(obj as usize + 0xC);
+        let f = vslot(w, slot);
+        let mut g = Regs::of(&p);
+        g.eax = f as u32;
+        g.ecx = w;
+        g.edx = buf as u32;
+        g.esi = p.ecx;
+        call_orig(f, &mut g, [buf as u32, size_p as u32, p.esi], false);
+        let size = *size_p;
+        (buf.add(1) as *mut u16).write_unaligned(size.wrapping_sub(3) as u16);
+        g.eax = buf as u32;
+        g.ecx = size.wrapping_sub(3);
+        g.edx = size & 0xFFFF;
+        g.esi = p.ecx;
+        call_orig4(SEND_CONN, &mut g, [buf as u32, size & 0xFFFF, 0, 0]);
+        finish_cookie(r, &mut g);
     }
 }
-unsafe fn h_join_new_session(id: usize, r: &mut Pushad, a: *const u32) {
-    unsafe { h_join(id, r, a, 5, 0x00E8_BF94, 8) }
+unsafe fn h_join_new_session(_id: usize, r: &mut Pushad, a: *const u32) {
+    unsafe { h_join(r, a, 5, 0x00E8_BF94, 8) }
 }
-unsafe fn h_join_success(id: usize, r: &mut Pushad, a: *const u32) {
-    unsafe { h_join(id, r, a, 6, 0x00E8_BFAC, 10) }
+unsafe fn h_join_success(_id: usize, r: &mut Pushad, a: *const u32) {
+    unsafe { h_join(r, a, 6, 0x00E8_BFAC, 10) }
 }
-unsafe fn h_join_failed(id: usize, r: &mut Pushad, a: *const u32) {
-    unsafe { h_join(id, r, a, 7, 0x00E8_BFC4, 10) }
+unsafe fn h_join_failed(_id: usize, r: &mut Pushad, a: *const u32) {
+    unsafe { h_join(r, a, 7, 0x00E8_BFC4, 10) }
 }
-unsafe fn h_join_complete(id: usize, r: &mut Pushad, a: *const u32) {
-    unsafe { h_join(id, r, a, 8, 0x00E8_BFDC, 10) }
+unsafe fn h_join_complete(_id: usize, r: &mut Pushad, a: *const u32) {
+    unsafe { h_join(r, a, 8, 0x00E8_BFDC, 10) }
 }
-port_thunk!(join_new_session_thunk, join_new_session_entry, SEND_JOIN_NEW_SESSION, h_join_new_session);
-port_thunk!(join_success_thunk, join_success_entry, SEND_JOIN_SUCCESS, h_join_success);
-port_thunk!(join_failed_thunk, join_failed_entry, SEND_JOIN_FAILED, h_join_failed);
-port_thunk!(join_complete_thunk, join_complete_entry, SEND_JOIN_COMPLETE, h_join_complete);
+port_thunk_frame!(join_new_session_thunk, join_new_session_entry, SEND_JOIN_NEW_SESSION, h_join_new_session, "ret", 0x540);
+port_thunk_frame!(join_success_thunk, join_success_entry, SEND_JOIN_SUCCESS, h_join_success, "ret", 0x540);
+port_thunk_frame!(join_failed_thunk, join_failed_entry, SEND_JOIN_FAILED, h_join_failed, "ret", 0x540);
+port_thunk_frame!(join_complete_thunk, join_complete_entry, SEND_JOIN_COMPLETE, h_join_complete, "ret", 0x540);
 
 // --- the connection-state senders --------------------------------------------------------------------------------------
 // Common frame of the originals: type byte at buf[0], u16 (size - 3) at buf[1], payload from the
