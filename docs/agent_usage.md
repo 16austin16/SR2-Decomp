@@ -278,3 +278,28 @@ lists of about 800.
 **Result: 5% of the 5-hour window and 1% of the week for 403 names: about 80 names per 1%.** Every agent stopped
 well short of its list: past the first 300-500 cards the remaining small functions are mostly Havok / CRT / net
 packet builders and handle-check fragments with no evidence, so yield fell to about 1 name in 4 cards.
+
+### 2026-11-28: naming round on larger functions, 6 Sonnet naming agents (docs 69-74)
+
+Candidates: 3,509 unnamed functions of 200-4000 bytes with a caller score of 1.5 or more, split by address into 6
+lists of about 585. Agents read compact evidence cards (callers, callees, strings, globals with their named users)
+and the full disassembly only when needed.
+
+| | 5-hour | Week |
+|---|---:|---:|
+| Before | 32% | 49% |
+| After the last agent | 41% | 50% |
+
+| Agent | Tokens | Names (named / documented) | Tokens per name |
+|---|---:|---:|---:|
+| m1 doc 69 (0x4012B0-0x55E970) | 252k | 115 (27 / 88) | 2.2k |
+| m2 doc 70 (0x55EC40-0x6CE030) | 211k | 223 (61 / 162) | 0.9k |
+| m3 doc 71 (0x6CE1F0-0x84F5C0) | 250k | 142 (54 / 88) | 1.8k |
+| m4 doc 72 (0x84F6C0-0x9C5A60) | 310k | 195 (108 / 87) | 1.6k |
+| m5 doc 73 (0x9C6270-0xB0A670) | 304k | 129 (80 / 49) | 2.4k |
+| m6 doc 74 (0xB0A960-0xDA0C50) | 292k | 104 (30 / 74) | 2.8k |
+| **Total** | **1.62M** | **908** | **1.8k** |
+
+**Result: 9% of the 5-hour window and 1% of the week for 908 names: about 100 names per 1%,** better than the
+small-function round (80 per 1%): larger functions carry strings and named callees. Unnamed leftovers are mostly
+Havok / CRT / Lua / zlib, ai_order helpers and string-less vehicle / nav / net bodies.

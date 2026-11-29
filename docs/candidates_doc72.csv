@@ -1,0 +1,196 @@
+address,name,subsystem,status,notes
+0x0084f6c0,net_pool_mover_state_data_free_all,net,named,moves every used node back to the free list under the pool critical section; pool allocator_init_mover_state_data (72)
+0x0084fa90,net_pool_mover_state_data_deltacomp_gb_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_mover_state_data_deltacomp_gb (72)
+0x0084fb90,net_pool_mover_state_data_deltacomp_gb_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_mover_state_data_deltacomp_gb (72)
+0x0084fc90,net_pool_mover_state_data_deltacomp_gb_free_all,net,named,moves every used node back to the free list under the pool critical section; pool allocator_init_mover_state_data_deltacomp_gb (72)
+0x00850060,net_pool_mover_state_data_coop_mp_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_mover_state_data_coop_mp (72)
+0x00850160,net_pool_mover_state_data_coop_mp_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_mover_state_data_coop_mp (72)
+0x00850260,net_pool_mover_state_data_coop_mp_free_all,net,named,moves every used node back to the free list under the pool critical section; pool allocator_init_mover_state_data_coop_mp (72)
+0x00850630,net_pool_mover_sim_state_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_mover_sim_state (72)
+0x00850730,net_pool_mover_sim_state_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_mover_sim_state (72)
+0x00850b10,net_pool_arb_mover_server_tracker_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_arb_mover_server_tracker (72)
+0x0085a9a0,net_pool_npc_creation_data_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_npc_creation_data (72)
+0x0085ae60,net_pool_npc_state_data_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_npc_state_data (72)
+0x0085af60,net_pool_npc_state_data_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_npc_state_data (72)
+0x0085b060,net_pool_npc_state_data_free_all,net,named,moves every used node back to the free list under the pool critical section; pool allocator_init_npc_state_data (72)
+0x0085b430,net_pool_npc_state_data_deltacomp_gb_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_npc_state_data_deltacomp_gb (72)
+0x0085b530,net_pool_npc_state_data_deltacomp_gb_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_npc_state_data_deltacomp_gb (72)
+0x0085b630,net_pool_npc_state_data_deltacomp_gb_free_all,net,named,moves every used node back to the free list under the pool critical section; pool allocator_init_npc_state_data_deltacomp_gb (72)
+0x0085bb00,net_pool_npc_state_data_coop_mp_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_npc_state_data_coop_mp (72)
+0x0085bc00,net_pool_npc_state_data_coop_mp_free_all,net,named,moves every used node back to the free list under the pool critical section; pool allocator_init_npc_state_data_coop_mp (72)
+0x0085bfe0,net_pool_npc_sim_state_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_npc_sim_state (72)
+0x0085c0e0,net_pool_npc_sim_state_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_npc_sim_state (72)
+0x0085eb80,net_pool_pipebomb_state_data_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_pipebomb_state_data (72)
+0x0085ec80,net_pool_pipebomb_state_data_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_pipebomb_state_data (72)
+0x0085ed80,net_pool_pipebomb_state_data_free_all,net,named,moves every used node back to the free list under the pool critical section; pool allocator_init_pipebomb_state_data (72)
+0x0085f150,net_pool_pipebomb_state_data_deltacomp_gb_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_pipebomb_state_data_deltacomp_gb (72)
+0x0085f250,net_pool_pipebomb_state_data_deltacomp_gb_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_pipebomb_state_data_deltacomp_gb (72)
+0x0085f350,net_pool_pipebomb_state_data_deltacomp_gb_free_all,net,named,moves every used node back to the free list under the pool critical section; pool allocator_init_pipebomb_state_data_deltacomp_gb (72)
+0x0085f720,net_pool_pipebomb_state_data_coop_mp_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_pipebomb_state_data_coop_mp (72)
+0x0085f820,net_pool_pipebomb_state_data_coop_mp_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_pipebomb_state_data_coop_mp (72)
+0x0085f920,net_pool_pipebomb_state_data_coop_mp_free_all,net,named,moves every used node back to the free list under the pool critical section; pool allocator_init_pipebomb_state_data_coop_mp (72)
+0x0086a130,net_pool_player_state_data_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_player_state_data (72)
+0x0086a230,net_pool_player_state_data_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_player_state_data (72)
+0x0086a330,net_pool_player_state_data_free_all,net,named,moves every used node back to the free list under the pool critical section; pool allocator_init_player_state_data (72)
+0x0086a730,net_pool_player_state_data_deltacomp_gb_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_player_state_data_deltacomp_gb (72)
+0x0086a830,net_pool_player_state_data_deltacomp_gb_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_player_state_data_deltacomp_gb (72)
+0x0086a930,net_pool_player_state_data_deltacomp_gb_free_all,net,named,moves every used node back to the free list under the pool critical section; pool allocator_init_player_state_data_deltacomp_gb (72)
+0x0086ad30,net_pool_player_state_data_coop_mp_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_player_state_data_coop_mp (72)
+0x0086ae30,net_pool_player_state_data_coop_mp_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_player_state_data_coop_mp (72)
+0x0086af30,net_pool_player_state_data_coop_mp_free_all,net,named,moves every used node back to the free list under the pool critical section; pool allocator_init_player_state_data_coop_mp (72)
+0x0086b330,net_pool_player_sim_state_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_player_sim_state (72)
+0x0086b430,net_pool_player_sim_state_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_player_sim_state (72)
+0x0086d860,net_pool_prop_state_data_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_prop_state_data (72)
+0x0086d960,net_pool_prop_state_data_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_prop_state_data (72)
+0x0086da60,net_pool_prop_state_data_free_all,net,named,moves every used node back to the free list under the pool critical section; pool allocator_init_prop_state_data (72)
+0x0086de30,net_pool_prop_state_data_deltacomp_gb_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_prop_state_data_deltacomp_gb (72)
+0x0086df30,net_pool_prop_state_data_deltacomp_gb_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_prop_state_data_deltacomp_gb (72)
+0x0086e030,net_pool_prop_state_data_deltacomp_gb_free_all,net,named,moves every used node back to the free list under the pool critical section; pool allocator_init_prop_state_data_deltacomp_gb (72)
+0x0086e400,net_pool_prop_state_data_coop_mp_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_prop_state_data_coop_mp (72)
+0x008708a0,net_pool_rocket_state_data_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_rocket_state_data (72)
+0x008709a0,net_pool_rocket_state_data_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_rocket_state_data (72)
+0x00870aa0,net_pool_rocket_state_data_free_all,net,named,moves every used node back to the free list under the pool critical section; pool allocator_init_rocket_state_data (72)
+0x00870e70,net_pool_rocket_state_data_deltacomp_gb_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_rocket_state_data_deltacomp_gb (72)
+0x00870f70,net_pool_rocket_state_data_deltacomp_gb_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_rocket_state_data_deltacomp_gb (72)
+0x00871070,net_pool_rocket_state_data_deltacomp_gb_free_all,net,named,moves every used node back to the free list under the pool critical section; pool allocator_init_rocket_state_data_deltacomp_gb (72)
+0x00871440,net_pool_rocket_state_data_coop_mp_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_rocket_state_data_coop_mp (72)
+0x00872820,net_pool_trigger_state_data_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_trigger_state_data (72)
+0x0087b250,net_pool_vehicle_state_data_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_vehicle_state_data (72)
+0x0087b350,net_pool_vehicle_state_data_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_vehicle_state_data (72)
+0x0087b450,net_pool_vehicle_state_data_free_all,net,named,moves every used node back to the free list under the pool critical section; pool allocator_init_vehicle_state_data (72)
+0x0087b820,net_pool_vehicle_state_data_deltacomp_gb_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_vehicle_state_data_deltacomp_gb (72)
+0x0087b920,net_pool_vehicle_state_data_deltacomp_gb_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_vehicle_state_data_deltacomp_gb (72)
+0x0087ba20,net_pool_vehicle_state_data_deltacomp_gb_free_all,net,named,moves every used node back to the free list under the pool critical section; pool allocator_init_vehicle_state_data_deltacomp_gb (72)
+0x0087bdf0,net_pool_vehicle_state_data_coop_mp_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_vehicle_state_data_coop_mp (72)
+0x0087bef0,net_pool_vehicle_state_data_coop_mp_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_vehicle_state_data_coop_mp (72)
+0x0087bff0,net_pool_vehicle_state_data_coop_mp_free_all,net,named,moves every used node back to the free list under the pool critical section; pool allocator_init_vehicle_state_data_coop_mp (72)
+0x0087c3d0,net_pool_vehicle_sim_state_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_vehicle_sim_state (72)
+0x0087c4d0,net_pool_vehicle_sim_state_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_vehicle_sim_state (72)
+0x0087c8a0,net_pool_vehicle_creation_data_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_vehicle_creation_data (72)
+0x0087c9a0,net_pool_vehicle_creation_data_free_esi,net,named,unlinks node esi from the used list and returns it to the free list under the critical section; pool allocator_init_vehicle_creation_data (72)
+0x0087cd60,net_pool_vehicle_ownership_event_data_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_vehicle_ownership_event_data (72)
+0x0087f0c0,mp_stat_award_district_b_check,multiplayer,documented,"stats_can_award + district_kind_flag_b_eax + stat_award_check; callers mp_game_over_announce, multi_blank_left_game_text (72)"
+0x00881640,human_pickup_weapon_ammo_add,weapons,documented,weapon_reserve_ammo + weapon_info_max_reserve + ammo_store_count; callers item_pickup_by_human and 0x880950 (72)
+0x008824a0,net_pool_inventory_list_item_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_inventory_list_item (72)
+0x008831f0,mp_matchmaking_hud_voip_datagroup_create,multiplayer,named,string 'mp_game_voip'; vint_datagroup_create + dataitems; caller luafn_mp_popup_is_matchmaking (72)
+0x0088a0f0,net_pool_vehicle_respawn_request_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_vehicle_respawn_request (72)
+0x0088a5b0,net_pool_multi_parked_vehicle_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_multi_parked_vehicle (72)
+0x0088a9d0,net_pool_reserved_respawn_array_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_reserved_respawn_array (72)
+0x00894b80,mp_bh_activity_ultor_time_voice_play,multiplayer,named,"strings ULTOR_TIME_02..06 and ULTOR_ACTIVITY_END_01 hashed with string_hash_lower, audio_voice_line_find_by_hash (72)"
+0x00898250,mp_custom_match_default_weapons_resolve,multiplayer,documented,"resolves weapon names (glock, beretta, magnum, desert eagle, Holt_55, tec9, SKR-9, Gal43, grenade, molotov, pipe_bomb, flashbang) with weapon_info_find_by_name (72)"
+0x0089d2d0,mp_bh_move_vehicle_to_spawn_pos_find_road,multiplayer,documented,only caller luafn_mp_bh_move_vehicle_to_spawn_pos; road_find_random_point_near (72)
+0x0089d4f0,mp_bh_turf_police_attack_target_pick,multiplayer,named,only caller luafn_mp_bh_turf_get_police_attack_target; uses weapon_info_ai_range_sq and vehicle checks (72)
+0x0089edb0,mp_bh_turf_decal_shader_params_set,multiplayer,named,strings 'Decal_Color_1' 'Decal_Color_2' 'Transition_Amount' via shader_param_set; turf-capture colour fade using timer_remaining (72)
+0x008a3cb0,mp_bh_activity_help_text_show,multiplayer,documented,string 'SYS_HUD_HELPTEXT' with audio_foley_find_by_hash (72)
+0x008a4060,mp_parked_vehicles_mp_city_name_build,multiplayer,documented,builds a 'MP - <name>' string from 'sr2_city' with %s%s%s; distant_entry_find_by_name; caller xtbl_load__parked_vehicles (72)
+0x008a4c00,mp_bh_derby_host_ai_vehicles_setup,multiplayer,documented,only caller derby host vf2; sets vehicle unenterable / hit points / never_die flags and places on road points (72)
+0x008a50b0,mp_bh_derby_host_ai_state_debug_draw,multiplayer,named,strings ROAMING / SELECTING / RAMMING / TELEPORTING drawn with gfx_draw_text_3d; sets cant_attack flag on AI drivers (72)
+0x008aa2f0,mp_bh_fraud_participant_money_icon_update,multiplayer,documented,string 'Icon_money'; physics_query_aabb over seats plus effect link start via 0x92d1a0 (72)
+0x008ab2d0,mp_bh_fraud_participant_icon_lg_c_update,multiplayer,documented,string 'icon_lg_c' with the same effect link start pattern as the money icon (72)
+0x008ab650,mp_bh_fraud_active_area_navpoints_create,multiplayer,documented,string 'fraud_active_center%i_%i_%i_%i'; creates a script navpoint reference and inserts it in a vhashtable (72)
+0x008aec80,mp_bh_hitman_host_spawn_police_car,multiplayer,named,"string 'car_4dr_police01', vehicle_create + spawn_points_search_in_range + net_send_prop_human_team (72)"
+0x008b1cc0,mp_bh_mayhem_console_index_arg,multiplayer,documented,string 'Index out of range (0-%i)' with console_arg_parse_number; callers mayhem host vf5 / vf8 (72)
+0x008b1db0,mp_bh_activity_mayhem_info_parse_modifiers,multiplayer,named,xtbl parse of 'Modifiers' / 'Modifier_type' / 'Weapon' / 'Vehicle_class' / 'Static_bonus' / 'Bonus_mult' / 'Help_Text' (72)
+0x008b2290,mp_bh_mayhem_host_icon_lg_d_effect_start,multiplayer,documented,string 'Icon_lg_d' with effect_find_by_name and effect link start (72)
+0x008b5570,mp_bh_mayhem_participant_main_step,multiplayer,documented,"called from mayhem participant vf9/vf10/vf11/vf13; stat awards, hud cash popup, braveheart packets (72)"
+0x008b8690,mp_bh_racing_host_update_race_state,multiplayer,documented,"racing host vf19 / participant; mp_race_entry_find_by_id_edi, net_send_braveheart_packet, mp_racing_text (72)"
+0x008b9d90,mp_bh_racing_participant_finish_nag_update,multiplayer,documented,string MP_ACT_RACING_FINISHED_NAG with audio_play; caller racing participant vf2 (72)
+0x008ba150,mp_bh_racing_participant_finish_nag_vehicle_check,multiplayer,documented,string MP_ACT_RACING_FINISHED_NAG; vehicle driver / race entry checks; caller racing participant vf2 (72)
+0x008bc860,mp_bh_snatch_host_icon_lg_b_effect_start,multiplayer,documented,string 'Icon_lg_b' with effect_find_by_name and effect link start (72)
+0x008c3120,mp_bh_trafficking_stat_award_check,multiplayer,documented,stats_can_award + stat_award_check; callers trafficking host vf14 / vf19 (72)
+0x008c3e60,mp_bh_trafficking_participant_mission_car_icon,multiplayer,documented,string 'mission_car_a'; trigger_activate plus icon_blue effect (72)
+0x008c3f90,mp_bh_trafficking_icon_blue_effect_start,multiplayer,documented,string 'icon_blue' with effect_find_by_name and effect link start (72)
+0x008c7330,mp_bh_trafficking_hud_prompt_update,multiplayer,named,strings MP_ACT_TRAFFICKING_PRESS_A_TO_DROPOFF / WAIT_FOR_DEALER; hud_slot_set_state with ui_button_image_tag (72)
+0x008ca3c0,coop_partner_may_have_dropped_message,multiplayer,named,string COOP_MAY_HAVE_DROPPED with lstr_get and wsprintf_1024; caller coop_do_frame (72)
+0x008cc310,gamespy_nat_negotiation_finish_start_next,gamespy,named,strings 'Negotatiation failed.' / 'Starting next nat negotiation successfully.' (72)
+0x008cc9f0,gamespy_modules_disconnect_all,gamespy,named,"logs 'Disconnecting Modules.', walks module list 0x252933c calling vf+0x10 on each, clears flag 0x2529333; called by luafn_mp_online_logout (72)"
+0x008cceb0,gamespy_login_state_machine_step,gamespy,named,"strings LOGIN_BAD_EMAIL / LOGIN_ERROR / LOGIN_BAD_NICK / LOGIN_BAD_PASSWORD and 'Set state to %u.'; calls multi_login_text, net_send_nat_3 (72)"
+0x008cd0d0,gamespy_module_register_dependency_failed,gamespy,documented,"string ""Failed to register, didn't have the correct dependencies.""; only caller 0x8ccd60 (module registration) (72)"
+0x008cd4f0,gamespy_nat_graph_add_edge,gamespy,documented,"string 'Adding edge: <%ls>-<%ls>', net_guid_equal on both ends, nat list 0x213ccf4/0x213ccf8 (72)"
+0x008cd910,gamespy_nat_negotiation_add,gamespy,named,"strings 'Adding Nat Negotiation: %i' / 'Failed, no space on the queue.' (72)"
+0x008cda00,gamespy_nat_negotiation_quick_check,gamespy,named,"strings 'Not needed, both were on the same subnet...' 'Failed quick check.' 'Already have an open path to this connection.' (72)"
+0x008cdb60,gamespy_nat_negotiation_cancel_for_conn,gamespy,named,strings 'Canceling NAT with conn %ls' and 'Stopping Negotiation with cookie %i'; closesocket then net_send_nat_2 (72)
+0x008cdce0,gamespy_nat_negotiations_cancel_all,gamespy,named,"closes sockets of NAT list 0x213ccfc via net_conn_table_find_by_field8_edi, recycles nodes to 0x213d228, logs 'Cleared error.' (72)"
+0x008ceaa0,gamespy_atlas_stat_keys_register,gamespy,documented,strings KEY_PLAYERNAME KEY_PSN_ID KEY_MULTI_BADGE KEY_RANKED_KILLS ... (atlas stat key names); caller gamespy_atlas_module::vf3 (72)
+0x008d0090,gamespy_server_browser_begin_update_with_filter,gamespy,named,"builds filter strings ('gamever','mode','ranked','online_name','custom_game', '%s=%u and ...') then ServerBrowserBeginUpdate2 (72)"
+0x008d47e0,gamespy_availability_check_send,gamespy,named,strings 'srow2pc' and '%s.available.gamespy.com'; gethostbyname + socket + sendto (72)
+0x008d7f10,gamespy_wsa_startup_checked,gamespy,documented,calls WSAStartup once with stack cookie; 59 callers across the gamespy code (72)
+0x008eaba0,gamespy_presence_connect_checked,gamespy,documented,string 'No callback.'; calls gpiConnect; only caller gamespy_presence_module::vf0_at10 (72)
+0x008fd650,gpi_parse_keyvalue_or_parse_error,gamespy,documented,copies 'Parse Error.' into the error buffer when the backslash-delimited key/value text is malformed; 20 gpi callers (72)
+0x009140c0,chunk_extras_parse_action_node_block,streamman,named,text-stream parse of '$Node Type:' '$Action Node:' '$Pos:' '$Orient:' '$Required Respect:' '$Object:' '$Object Chunk UID:' '$Object Pos:' '$Object Orient:' '+Chunk:' (72)
+0x00914740,chunk_extras_parse_cts_file,streamman,named,"path_change_extension '.cts', skips to '$Node Type:' then calls 0x9140c0; caller streamman_chunk_extras_parse_nodes (72)"
+0x00918ec0,game_init_damage_regions_tables,data,documented,xtbl_load_damage_regions + table setup; caller game_init_systems (72)
+0x0091a0b0,door_interaction_prompt_update,object,named,"strings 'icon_kickdoor' and 'icon_hand'; bsp_point_in_volume, door_set_locked, effect_find_by_name; callers net_send_door_event and 0x91a680 (72)"
+0x0091b140,door_event_broadcast_state,object,documented,net_send_packet_to_remotes with streamman_chunk_index_containing_addr_edi; callers include chunk door code and 0x9fb830 (72)
+0x0091b270,door_event_apply_remote,object,documented,callers 0x91b140 and net_recv_door_event; virtual call plus 0x91b3a0 (72)
+0x0091b7e0,door_message_override_set_and_broadcast,object,named,callers luafn_door_message_override and net_recv_door_event; util_wstricmp then net_send_packet_to_remotes (72)
+0x0091b950,game_init_drugs_item_handle_cache,object,documented,string 'weapon_handle' plus xtbl_load_drugs; caller game_init_systems (72)
+0x0091ca40,weapon_model_attach_points_resolve,weapons,named,"stricmp over model node names: muzzle_flash, weapon_handle, handle_left, secondary_handle(_left), shell_eject, gunmag_handle, weapon_impact1/2; stores indices (-1 when missing) (72)"
+0x0091da00,gamesave_human_weapons_ammo_save,save,documented,ammo_store_count + human_ptr_is_player_human; callers gamesave_s03_player_character_save and gamesave_s06_contacts_homies_save (72)
+0x0092d1a0,object_effect_link_start_and_broadcast,effects,documented,effect_start + damage_record_init + net_send_packet_to_list_or_remotes; 123 callers incl. object_effect_links_update (72)
+0x0092ff60,item_pickup_spawn_item_object,object,documented,object_template_find + object_item_create; only caller item_pickup_by_human (72)
+0x009302d0,game_init_item_smesh_weapon_handle_cache,object,documented,strings '.smesh_pc' and 'weapon_handle'; smesh_table_find; caller game_init_systems (72)
+0x009303b0,game_init_item_pickup_types_load,object,documented,strings 'coin' 'big_money' 'icon_green' 'map_act_protectacquire'; xtbl_load_items_3d + color_pool; caller game_init_systems (72)
+0x00931cb0,script_item_collected_spawn,object,documented,item_collected_message + object_item_create; only caller script_item::vf6 (72)
+0x00931db0,item_spawn_random_velocity,object,documented,"object_item_create then random linear and angular velocity; callers level_objects_load_table, 0x926b20 (72)"
+0x00933240,object_item_drop_ground_snap,object,documented,"physics_raycast + physics_body_set_position; callers object_item_create, script_item::vf9 (72)"
+0x00934c60,object_props_handle_bones_update,object,documented,strings 'handle_right' and 'handle_left'; sole caller object_props_update (72)
+0x0093d310,spawn_system_quick_refresh,world,documented,"traffic_records_despawn_removable + spawn_stream_budget_* + spawn_streaming_update + ambient_peds_spawn_pass + parked_vehicles_quick_update; callers cutscene_stop, luafn_spawning_* (72)"
+0x00944120,spawn_node_net_acquire_and_announce,net,documented,spawn_node_acquire_ped/vehicle with rsched_add_ref_net and net_send_packet; 26 callers (72)
+0x009442d0,spawn_node_net_release_and_announce,net,documented,rsched_release_net with net_send_packet; 24 callers (72)
+0x00945520,net_pool_osd_vehicles_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_osd_vehicles (72)
+0x00947570,loading_spawn_budget_pass,world,documented,callers loading_state_frame and world_streaming_do_frame; spawn_stream_budget_compute/publish/add (72)
+0x0094ab20,projectiles_update_main_loop,weapons,documented,"only caller projectiles_update (3890 bytes); timers, physics_body_get_transform, effect_start, damage_record_init (72)"
+0x0094beb0,game_init_projectile_types_load,weapons,documented,string 'RPG_FIRE' with string_hash_lower; projectile arrays 0x215e078..; caller game_init_systems (72)
+0x0094e390,projectile_stop_effect_and_audio,weapons,documented,"effect_stop_by_handle + audio_voice_slot_fade_out; callers projectile_create, 0x94ab20 (72)"
+0x00952cc0,searchlight_bbox_compute,world,documented,callers searchlight::get_local_bbox / get_world_bbox; mat33_from_forward_up_pose + attach_transform_resolve (72)
+0x00953970,searchlight_update_main,world,documented,"only caller searchlight_update; net_send_notor_pkt_2, vehicle_seat_occupant_by_index, target tracking (72)"
+0x00954600,searchlight_target_track_update,world,documented,"callers 0x953970 and 0x953c80; rng_float_range, vehicle_seat_occupant, math_vec3_equal (72)"
+0x009551f0,game_init_searchlight_tables_load,data,named,xtbl_load_searchlight_patterns + xtbl_load_searchlight_types; caller game_init_systems (72)
+0x00955560,script_searchlight_register_object,world,documented,only caller script_searchlight::vf6; object_register + searchlight list globals 0x215e0bc/0x215e0c0 (72)
+0x009570c0,spawn_group_member_destroy_by_object,world,documented,npc_set_force_flag_special_spawn + vehicle_take_damage + human_apply_damage; callers cell/special spawn group find_member_by_object (72)
+0x00957460,game_init_notoriety_spawn_throwables,world,named,xtbl_load_notoriety_spawn then weapon_info_find_by_name 'pipe_bomb' and 'molotov'; caller game_init_systems (72)
+0x00957580,traffic_spawn_vehicle_member_register,world,documented,"current_spawn_group_alloc_member + vehicle_set_force_flag_special_spawn; callers traffic_spawn_attempt, traffic_vehicle_spawn_try (72)"
+0x0095cdb0,net_send_prop_human_persona,net,named,"strings 'human' and 'persona' hashed with string_crc32, net_send_packet / to remotes (same pattern as net_send_prop_human_team) (72)"
+0x0095ecf0,human_pkt_send_09_prepare,net,documented,"only caller human_pkt_send_09; action_id_flags_test, cutscene_in_progress, object_is_player_human (72)"
+0x0095f730,human_melee_grab_attack_step,human,documented,"strings 'grab' 'havok' 'unarmed' 'melee' (2535 bytes); net_send_human_pkt_6, ai_event_post, ai_order_k22_start (72)"
+0x00960a80,human_free_for_new_action_timed_esi,human,documented,same gate as 0x960c30 plus timer_remaining/timer_set and human_anim_set_update; 82 callers (72)
+0x00960c30,human_free_for_new_action_esi,human,documented,false while [+0x110c] bit0 is clear or in vehicle transition or carried; 78 callers (ai_order updates); checks [[v+0x84E4]+0x9C]==1 class (72)
+0x00968540,net_send_prop_human_cash,net,named,"strings 'human' and 'cash', net_handle_to_net_id + net_send_packet (72)"
+0x00968690,net_send_prop_human_damage_multiplier,net,named,"strings 'human' and 'damage_multiplier', net_handle_to_net_id + net_send_packet (72)"
+0x0096c670,human_anim_set_update_variant_net_sync,anim,documented,only caller human_anim_set_update; net_send_prop_human_stand/walk/run_variant after anim_track_lookup_two_sets (72)
+0x00970d50,weapon_contact_damage_update_part_a,weapons,documented,only caller weapon_contact_damage_update; damage_record_init + effect_start (72)
+0x00970e90,weapon_contact_damage_update_part_b,weapons,documented,only caller weapon_contact_damage_update; physics impulses + damage_record_init + effect_start (72)
+0x00971010,weapon_contact_damage_update_part_c,weapons,documented,only caller weapon_contact_damage_update; impulses with mat33_from_forward_up + effect_start (72)
+0x00971220,weapon_contact_damage_update_part_d,weapons,documented,"only caller weapon_contact_damage_update; human_take_damage, rig_handle_track_flag_b, ai_gaze_clear (72)"
+0x00974370,weapon_bullet_trace_flinch_suppress,weapons,documented,only caller weapon_bullet_trace; human_set_force_flag_suppress_flinch + 0x96ab00 (72)
+0x0097b2d0,weapon_bullet_trace_hit_resolve,weapons,documented,"only caller weapon_bullet_trace (1507 bytes); human_from_handle_kind2, audio_play, human_pkt_send_09 (72)"
+0x00985750,human_ai_pre_think_player_dead_fade_step,human,documented,"only caller human_ai_pre_think; human_set_hit_points, game_clock_advance, screen_fade_set_alpha (72)"
+0x00988310,human_inventory_ensure_default_items,human,documented,"string_hash_lower of 'blunt' '40oz' 'the_fist' 'large_softdrink'; inventory_find_slot_with_item; callers item_pickup_by_human, luafn_liquor_store_check_slots (72)"
+0x00989a90,human_revive_effect_start,human,named,string 'revive'; effect_find_by_name + effect_start + human_anim_set_update; callers npc/player remote_do_frame (72)
+0x00989d70,gamesave_inventory_slots_restore,save,documented,"list_2143fa0_pop_head_eax; callers gamesave_player_inventory_restore, gamesave_s03_player_character_load, gamesave_s06_contacts_homies_load (72)"
+0x0098fd10,net_pool_party_hookups_alloc,net,named,pops a node from the free list and links it to the used list under the pool critical section; pool allocator_init_party_hookups (72)
+0x00994070,human_pkt_send_09_body,net,documented,"only caller human_pkt_send_09; vehicle_seat_occupant, hkrotation_to_mat33, stack-cookie packet build (72)"
+0x00995610,npc_multi_registration_write_migration_data_body,net,documented,"only caller npc_multi_registration::write_migration_data (3684 bytes); nav route free, net_send_actn_reqs_2 (72)"
+0x00996480,npc_multi_registration_on_ownership_taken_body,net,documented,"only caller npc_multi_registration::on_ownership_taken (3709 bytes); nav_path_free_all, human_pkt_send_09, human_apply_hit (72)"
+0x009974c0,human_state5_orient_slerp_step,human,documented,only caller human_state5_update; quat_slerp_to + quat_to_mat33 (72)
+0x00999400,human_state4_climb_probe_raycast,human,documented,only caller human_state4_update; physics_raycast then human_climb_start (72)
+0x0099a1e0,human_state7_fight_club_player_check,human,documented,only caller human_state7_update; fight_club_get_player_flag + activity_current_type (72)
+0x0099e6d0,human_state3_nav_follow_step,human,documented,"callers human_state3_update and 0x99e5f0; nav_route_list_free, nav_path_free_all, human_state_set (72)"
+0x009a02b0,gamesave_player_customisation_parachute_backpack_find,save,named,string 'Parachute Backpack' via xtbl_name_hash_table_find_index_stdcall; caller gamesave_player_customisation_save (72)
+0x009a3a10,human_ai_pre_think_player_hp_regen,human,documented,only caller human_ai_pre_think; gameplay_constants player floats + human_adjust_hit_points (72)
+0x009a3cf0,human_ai_pre_think_leash_return_order,human,documented,only caller human_ai_pre_think; ai_order_set + net_send_prop_human_ai_data_leash_params (72)
+0x009a4240,humans_post_update_player_recover_out_of_world,human,documented,"only caller humans_post_update; find_closest_respawn_nav_functor, object_teleport, camera calls (72)"
+0x009a46d0,humans_post_update_rig_bounds_update,human,documented,only caller humans_post_update; human_compute_rig_bounds + rig_tracks_update_cached_by_index (72)
+0x009ad900,human_lod_console_command,human,documented,"strings 'LOD selection %s, LOD selected = %d' with enabled/disabled/true/false; console_arg_parse_number (72)"
+0x009af7f0,human_follower_downed_start_revive,human,documented,strings PLAYER_REVIVE_FOLLOWER and 'You have %d seconds to revive your follower'; callers human_on_death and human_pkt_sub_07 (72)
+0x009b09e0,net_send_human_pkt_10_body,net,documented,only caller net_send_human_pkt_10; net_send_packet_to_remotes + human_anim_set_update + timer_set_random (72)
+0x009b0ba0,net_send_human_pkt_11_body,net,documented,only caller net_send_human_pkt_11; same shape as pkt_10 body (72)
+0x009b0d20,net_send_human_pkt_13_body,net,documented,only caller net_send_human_pkt_13; same shape as pkt_10 body (72)
+0x009b1b20,human_human_shield_hold_update,human,named,"strings Human_Shield_quickkill / release / release_dead / toss; human_anim_set_update, human_apply_hit, weapon_info_index_by_name (72)"
+0x009b1e80,human_hospital_bed_respawn_start,human,documented,"string 'GML1_HospitalBed'; human_apply_hit, inventory_equip_slot, net_send_human_pkt_5; callers human_vehicle_ride_update, net_send_human_pkt_9 (72)"
+0x009b9630,human_voodoo_glow_effect_start,human,named,strings 'R-hand' and 'perfect aim is %s'; effect_start on the R-hand bone; caller luafn_voodoo_glow_start (72)
+0x009bd360,human_weapon_audio_update,human,documented,"callers human_ai_think and humans_post_update; weapon_info_uses_bullet_ammo, audio_play*_3d, timers (1809 bytes) (72)"
+0x009bda80,human_voice_volume_fade_update,human,documented,callers human_ai_think and humans_post_update; audio_voice_get_volume/set_volume with math_float_approach_target (72)
+0x009c4d20,human_render_attachments_gun_mag_out_transform,human,documented,string 'gunmagout_handle'; rig_bone_transform + transform_table_get_entry; only caller human_render_attachments_build (72)
+0x009c5220,human_weapon_auto_reload_step,weapons,documented,"weapon_clip_size + weapon_reload_from_store; callers 0x8af560, 0x9c53c0, human_ai_think (72)"
