@@ -2122,7 +2122,10 @@ pub(crate) fn install_port_modules() {
     if !module_skipped("port_small_a") { crate::port_small_a::install(); }
     if !module_skipped("port_small_b") { crate::port_small_b::install(); }
     if !module_skipped("port_small_c") { crate::port_small_c::install(); }
-    if !module_skipped("port_small_vint") { crate::port_small_vint::install(); }
+    // port_small_vint is off: its shared vint property wrapper (wrap_entry) crashed the game on the mission-failed
+    // screen (2026-11-29, stack through vint_prop_get_bitmap_circle_end_angle 0xBA5C30). See docs/TODO.md.
+    const SMALL_VINT_ON: bool = false;
+    if SMALL_VINT_ON && !module_skipped("port_small_vint") { crate::port_small_vint::install(); }
     if !module_skipped("port_small_data") { crate::port_small_data::install(); }
     if !module_skipped("port_small_game") { crate::port_small_game::install(); }
     if !module_skipped("port_h1") { crate::port_h1::install(); }
@@ -2180,6 +2183,8 @@ pub fn install_all() {
             }
             Err(e) => log(&format!("hook game_frame_tick failed: {e:?}")),
         }
+
+        crate::intro::install();
 
         let current = std::slice::from_raw_parts(HASH_FILENAME_CI as *const u8, HASH_FILENAME_CI_BODY.len());
         if current != HASH_FILENAME_CI_BODY {

@@ -429,7 +429,10 @@ extern "C" fn p_vb_release(r: &mut Pushad, a: *const u32) {
         s.eax = eax;
         s.ecx = ecx;
         s.edx = edx;
-        s.call(edx as usize, &[eax]);
+        // tail jump: the callee sees the rewritten first argument, then the caller's other arguments
+        let mut fwd: [u32; 16] = std::array::from_fn(|i| rd(a as usize + 4 * i));
+        fwd[0] = eax;
+        s.call(edx as usize, &fwd);
         s.put(r);
     }
 }

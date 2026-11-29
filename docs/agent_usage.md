@@ -303,3 +303,28 @@ and the full disassembly only when needed.
 **Result: 9% of the 5-hour window and 1% of the week for 908 names: about 100 names per 1%,** better than the
 small-function round (80 per 1%): larger functions carry strings and named callees. Unnamed leftovers are mostly
 Havok / CRT / Lua / zlib, ai_order helpers and string-less vehicle / nav / net bodies.
+
+### 2026-11-28: 6 Sonnet porting agents on the naming docs' ranked candidates + 1 fixer agent
+
+Lists: 248 candidates (port tables of docs 65-74, plus the net pool alloc / free and memb_pkt setter families),
+about 42 per agent. The fixer repaired the 12 older ports that failed the tail-call argument check.
+
+| | 5-hour | Week |
+|---|---:|---:|
+| Before | 41% | 50% |
+| After the last agent | 58% | 52% |
+
+| Agent | Tokens | Installed by the agent | Removed or skipped |
+|---|---:|---:|---:|
+| r1 (finders, cash, density, packet senders) | 397k | 38 (36 PASS + 2 INC) | 4 skipped |
+| r2 (name-to-index tables, HUD msg lists) | 264k | 31 (30 PASS + 1 INC) | 11 skipped |
+| r3 (net pools, deadlines) | 183k | 42 (42 PASS) | 0 |
+| r4 (net pools, mp helpers, gamesave ammo) | 230k | 39 (39 PASS) | 1 skipped |
+| r5 (rig getters, script lists, memb_pkt setters) | 356k | 41 (41 PASS) | 1 removed |
+| r6 (vehicle helpers, text stream, math) | 298k | 32 (32 PASS) | 6 skipped |
+| fixer (12 tail-call FAILs) | 115k | 12 fixed (12 PASS) | 0 |
+| **Total** | **1.84M** | **226 new ports (coordinator re-judge: 223 PASS + 3 INC) + 12 fixes** | |
+
+**Result: 17% of the 5-hour window and 2% of the week for 226 ports: about 13 ports per 1%, the same rate as the
+last round.** The count was capped by the lists (most agents finished or nearly finished theirs), not speed;
+the functions were larger (50-450 bytes), at about 7.6k tokens per port against 5.8k last round.

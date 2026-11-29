@@ -367,7 +367,7 @@ macro_rules! ht_init {
 // reset(): count = 0, probe limit = 1, then a tail jump through vtable slot 6.
 macro_rules! ht_reset {
     ($e:ident, $t:ident, $i:expr, $ret:literal) => {
-        extern "C" fn $e(r: &mut Pushad, _a: *const u32) {
+        extern "C" fn $e(r: &mut Pushad, a: *const u32) {
             unsafe {
                 count($i);
                 let this = r.ecx as usize;
@@ -375,7 +375,9 @@ macro_rules! ht_reset {
                 let f = rd(vt as usize + 0x18);
                 wd(this + 0xC, 0);
                 wd(this + 0x10, 1);
-                r.eax = crv(f as usize, vt, this as u32, f, r.esi, r.edi, &[]);
+                // tail jump: the callee sees the caller's own stack arguments
+                let fwd: [u32; 8] = std::array::from_fn(|i| rd(a as usize + 4 * i));
+                r.eax = crv(f as usize, vt, this as u32, f, r.esi, r.edi, &fwd);
             }
         }
         thunk!($t, $e, $ret);

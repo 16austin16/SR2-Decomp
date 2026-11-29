@@ -27,6 +27,7 @@ mod crash;
 mod detour;
 mod display;
 mod frame;
+mod intro;
 mod gfx_cmd;
 mod hddio;
 mod hooks;

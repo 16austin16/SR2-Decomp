@@ -695,19 +695,21 @@ regs_thunk!(start_blocked_thunk, start_blocked_entry);
 
 // --- 0x603E30 diversion_current_type_id ---------------------------------------------------------------
 
-unsafe fn div_type_id() -> u32 {
+unsafe fn div_type_id(a: *const u32) -> u32 {
     unsafe {
         let inst = rd(DIVERSION);
         if inst == 0 {
             return NONE;
         }
-        vcall(rd(inst as usize + 8), 2, &[])
+        // tail jump: the callee sees the caller's own stack arguments
+        let fwd: [u32; 8] = std::array::from_fn(|i| rd(a as usize + 4 * i));
+        vcall(rd(inst as usize + 8), 2, &fwd)
     }
 }
 
-extern "C" fn div_type_id_entry(r: &mut Pushad, _: *const u32) {
+extern "C" fn div_type_id_entry(r: &mut Pushad, a: *const u32) {
     let p = *r;
-    r.eax = checked(DIV_TYPE_ID, &p, &[], unsafe { div_type_id() });
+    r.eax = checked(DIV_TYPE_ID, &p, &[], unsafe { div_type_id(a) });
 }
 regs_thunk!(div_type_id_thunk, div_type_id_entry);
 

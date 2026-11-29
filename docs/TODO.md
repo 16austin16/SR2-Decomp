@@ -51,10 +51,20 @@ The work agreed for later, in rough priority order. Done items move to the commi
        pointer at 0xEAC4E0 is null while the count still has entries). Not from rounds 10/11 (it crashes with
        them skipped). Low priority: the co-op system is GameSpy-based and will be redone.
      - (Done 2026-11-28: the judge compares the arguments a tail jump hands on. Of the 31 excluded round 10/11
-       tail-jmp ports, 19 pass and are installed again; 12 FAIL and stay excluded.) Older play-tested ports that
-       now FAIL this check (they call the method without the caller's arguments): 0x4AC0E0, 0x603E30, 0x70BC00,
-       0x70BE30, 0x9FE7B0, 0x9FEB10, 0xA5FDD0, 0xA77920, 0xAD33B0, 0xB8A050, 0xD186B0, 0xD187D0 (mostly
-       vhashtable::reset and gr_vertex_buffer::Release). Fix: forward the caller's stack words at the tail call.
+       tail-jmp ports, 19 pass and are installed again; 12 FAIL and stay excluded.) The 12 older play-tested ports
+       that failed this check (vhashtable::reset family, diversion_current_type_id, gr_vertex_buffer::Release and
+       its twin) now forward the caller's stack words and PASS (pending play test).
+     - (Done 2026-11-29: every installed port that FAILed the last all-ports judge run, 708 of them plus the 17
+       garage / activity ports found in play, is in portlib EXCLUDED; the game runs the original for each. The play
+       test found the garage marker / screen missing (garages_load_table) and the Mayhem and other activities
+       missing (activity_info::load_from_table and 14 more).) **Redo these ports** against the current judge: they
+       are back to `named` in functions.csv; by subsystem class 184, script 158, render 71, data 34, vint 28, math 24,
+       camera 20, nav 19, ...
+     - port_small_vint (156 vint property getters / setters through one wrapper, wrap_entry) is switched off
+       (SMALL_VINT_ON in hooks.rs): dying in a mission crashed in it (eip garbage after the wrapper's call to
+       obj->vtable[slot], reached from vint_object_base::clone through vint_prop_get_bitmap_circle_end_angle
+       0xBA5C30). Every port in it PASSes the judge, so the judge misses something here: likely the wrapper
+       copies only 10 words of the caller's frame for the method's stack arguments, or a method takes more.
      - 18 INCONCLUSIVE left (all ports at 200 cases: PASS 5450, FAIL 737, INC 18, ERROR 1): low coverage needing
        three or more conditions (ai_order_k0b/k1a net read/write, cam_4938c0, misc_packet_sub_0b, net_object_*,
        nav_route_record_free, vint_value_equals, physics_contact_lists_init, ...), and two that never run clean:

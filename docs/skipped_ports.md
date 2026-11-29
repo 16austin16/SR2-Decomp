@@ -135,3 +135,19 @@ Duplicates of older ports, removed: 0x53ED30, 0x5C7EC0, 0x5CDE70, 0x609960, 0x61
 Families skipped by the agents: stack-cookie frames, `and esp,-N` aligned frames, functions returning fnstsw /
 lahf status bits, long x87 compare loops, jump-table entry points, big xtbl loaders, cutscene and multi_*_text
 init code, functions under 5 bytes, MSVC STL stream classes.
+
+## Ranked candidates from naming docs 65-74 (2026-11-28, port_r1-r6)
+
+Removed by agents: 0xA5BC10 scrpt_pkt_send_1a_op0d_mover_adjust_hit_points (one world reaches a path where the
+original's stack drifts across indirect calls; the port cannot reproduce it).
+Not attempted (x87 geometry / rounding, big cookie frames, packet builders, random-pick bodies): r1 0x470520
+0x471B20 0x4BDFC0 0x5008D0; r2 0x5E3F50 0x62EA20 0x64BE70 0x66AC00 0x6785D0 0x796140 0x796240 0x796330 0x798B90
+0x79CA80; r4 0x8D47E0 (GameSpy); r6 0xAB80E0 0xABB270 0xAE8B70 0xAEB4E0 0xB0A960 (debug draw), 0xC9B602 (CRT).
+Under 5 bytes: 0x6097C0.
+
+## Switched off after the 2026-11-29 play test
+
+- portlib EXCLUDED: 708 ports that FAIL the current judge (all-ports run of 2026-11-28), plus 0x550D60
+  garages_load_table and 0x554E20 garage_exit_tutorial (garage marker and screen missing in game) and 15 activity
+  ports led by 0x53D7C0 activity_info::load_from_table (Mayhem and other activities missing). To be redone.
+- port_small_vint (156 ports) is off: crash on the mission-failed screen through its shared wrapper.
