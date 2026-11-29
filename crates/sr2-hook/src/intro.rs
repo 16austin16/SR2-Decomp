@@ -6,12 +6,18 @@
 //! Volition path (0x73BE60) calls the cleanup and sets the startup state to 2. So the wrapper fails
 //! the open for the two logo files only; every other movie (cutscenes, tutorials) opens normally.
 //!
-//! On by default. `intro_logos = play` in sr2-hook.ini turns it off.
+//! The GameSpy logo is the first of the two startup legal pages. `ui_legal_screens_load` (0x68BD20) copies the
+//! names ui_legal_gamespy.peg_pc / .tga and ui_legal_pc_us.peg_pc / .tga into two 0x41-byte lists and sets the
+//! page count [0x2527B98] to 2; the loading loop shows the pages in order. Patching the two GameSpy string
+//! operands (0x68BD42, 0x68BD82) to the pc_us strings and the count immediate (0x68BDB9) to 1 leaves only the
+//! legal page.
+//!
+//! On by default. `intro_logos = play` in sr2-hook.ini turns both off.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect};
 
 use crate::log;
 
@@ -74,4 +80,33 @@ pub fn install() {
         VirtualProtect(cell as *const c_void, 4, old, &mut old);
     }
     log("intro: logo movies will be skipped (intro_logos = play in sr2-hook.ini to keep them)");
+    skip_gamespy_page();
+}
+
+/// (address, original bytes, new bytes): the legal-page list loses the GameSpy page.
+const GAMESPY_PATCH: [(usize, [u8; 4], [u8; 4]); 3] = [
+    (0x0068_BD42, 0x00DF_FA48u32.to_le_bytes(), 0x00DF_FA1Cu32.to_le_bytes()), // ui_legal_gamespy.peg_pc -> ui_legal_pc_us.peg_pc
+    (0x0068_BD82, 0x00DF_FA60u32.to_le_bytes(), 0x00DF_FA34u32.to_le_bytes()), // ui_legal_gamespy.tga -> ui_legal_pc_us.tga
+    (0x0068_BDB9, 2u32.to_le_bytes(), 1u32.to_le_bytes()),                     // page count 2 -> 1
+];
+
+fn skip_gamespy_page() {
+    unsafe {
+        for &(addr, old, _) in &GAMESPY_PATCH {
+            if std::slice::from_raw_parts(addr as *const u8, 4) != old {
+                log(&format!("intro: unexpected bytes at {addr:#x}; GameSpy page not skipped"));
+                return;
+            }
+        }
+        for &(addr, _, new) in &GAMESPY_PATCH {
+            let mut prev = 0u32;
+            if VirtualProtect(addr as *const c_void, 4, PAGE_EXECUTE_READWRITE, &mut prev) == 0 {
+                log("intro: VirtualProtect failed; GameSpy page not fully skipped");
+                return;
+            }
+            std::ptr::copy_nonoverlapping(new.as_ptr(), addr as *mut u8, 4);
+            VirtualProtect(addr as *const c_void, 4, prev, &mut prev);
+        }
+    }
+    log("intro: GameSpy logo page skipped");
 }
