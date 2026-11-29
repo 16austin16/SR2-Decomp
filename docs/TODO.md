@@ -47,6 +47,11 @@ The work agreed for later, in rough priority order. Done items move to the commi
        still never run clean.
      - In `--all` runs a few ports flip between runs (0x694800, 0x6CB2E0, 0x713830 judged alone PASS or differ):
        state leaks between ports in the same judge process. Find what is not reset.
+     - Editing the co-op session name (pause menu, Coop tab) crashes in frame::overlays_render (the overlay list
+       pointer at 0xEAC4E0 is null while the count still has entries). Not from rounds 10/11 (it crashes with
+       them skipped). Low priority: the co-op system is GameSpy-based and will be redone.
+     - Tail jumps: the judge does not compare the arguments a `jmp reg` / `jmp [mem]` hands on. 31 round 10/11
+       ports ending in one are EXCLUDED in portlib (0x6F4550 crashed a mission). Teach the judge, then re-judge.
      - luafn_is_signed_in (round 10): ECX after the cookie-check stub differs between the original and the port.
    - **More realistic random worlds**, to turn the ~265 INCONCLUSIVE ports into real verdicts. INCONCLUSIVE means
      that over 80% of the random cases crash on both sides before doing much, so most of the function goes untested.
