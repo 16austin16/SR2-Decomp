@@ -132,8 +132,14 @@ Where things are:
   carry vtable pointers into the judge's vtable page) and are compared like direct calls.
 - To override a wrongly detected callee (stack size, float result, which registers it keeps), ask the coordinator; do not
   edit `callees.toml` yourself.
+- Judge changes of 2026-11-29: the test stack below the arguments is filled with stale words (marker constants,
+  0xCDCDCDCD / 0xCCCCCCCC, return addresses, stack and arena pointers), and some stack argument words get them too.
+  A port must not read uninitialised stack (an original that copies uninitialised locals into memory needs a framed
+  thunk that reads the same slots), and a wrapper must call through the caller's real stack, never copy it and
+  search it for a marker (the port_small_vint crash). An indirect call whose arguments the caller cleans up with a
+  later, merged `add esp` counts as cdecl. A case where only one side hits the time limit is not counted.
 - Judge source hash (SHA-256 of `crates/sr2-judge/src/*.rs`, `build.rs`, `callees.toml` and `crates/sr2-hook/src/registry.rs`):
-  `3a1ad2d3e65845b15e6d7e44ad45ac1955215c914ae0d8b60e965998318a0da1`. If a run prints a different hash, stop and tell the coordinator.
+  `f3813f0ed811ac29d15339db08c52d5d30d48c2bba034621e050d2c576b22fb3`. If a run prints a different hash, stop and tell the coordinator.
 
 ## Checks
 - Pure functions: a relocated-original shadow (detour::relocate) for the first 3000 calls, keeping the

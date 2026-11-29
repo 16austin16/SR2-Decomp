@@ -66,7 +66,8 @@ fn parent(args: &[String]) -> u32 {
     // --from N (parent only): begin at port N, for resuming a long run.
     let start = args.iter().position(|a| a == "--from").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(0usize);
     let mut kept: Vec<String> = Vec::new();
-    let mut jobs = 1usize;
+    // Default: one child per logical CPU (each child judges every Nth port).
+    let mut jobs = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 32);
     let mut skip_next: Option<&str> = None;
     for (i, a) in args.iter().enumerate() {
         if let Some(what) = skip_next.take() {

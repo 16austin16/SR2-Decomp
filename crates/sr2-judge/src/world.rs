@@ -280,6 +280,24 @@ pub fn make(seed: u64, info: &FnInfo) -> World {
     for v in stack.iter_mut() {
         *v = reg_value(&mut r, rich);
     }
+    // Stale words of the kinds a real caller's frame holds above the arguments (saved registers, return addresses,
+    // tool fill patterns, marker words): code that copies or scans the caller's frame must cope with them. From a
+    // separate generator, so the rest of the world stays as it was. SR2J_ZEROSTACK=1 turns this off.
+    if std::env::var_os("SR2J_ZEROSTACK").is_none() {
+        let mut q = Rng(seed ^ 0x0057_A1E5_7ACC);
+        for v in stack.iter_mut().skip(1) {
+            if q.below(8) == 0 {
+                *v = match q.below(6) {
+                    0 => 0x5352_324D,
+                    1 => 0xCDCD_CDCD,
+                    2 => 0x0040_1000 + q.below(0x009A_F000),
+                    3 => crate::exec::after_call as *const () as usize as u32,
+                    4 => stubs::STUB_BASE as u32 + q.below(64) * stubs::STUB_SLOT as u32,
+                    _ => (crate::exec::ESP_IN as u32 - 0x8000 + q.below(0x8000)) & !3,
+                };
+            }
+        }
+    }
     let mut xmm = [[0u32; 4]; 8];
     for x in xmm.iter_mut() {
         for l in x.iter_mut() {

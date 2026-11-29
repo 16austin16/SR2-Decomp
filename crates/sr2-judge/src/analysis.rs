@@ -333,6 +333,49 @@ impl Analyzer {
     /// the epilogue removes) is what the callee took. Depth is tracked along the instructions in order from the
     /// start: push / pop, add / sub esp, direct calls pop their known ret N. None when this cannot be trusted:
     /// another indirect call or a frame-pointer epilogue in the way, or a negative result.
+    /// Whether the arguments pushed for the indirect call at `idx` (`pushed` bytes) are removed by the caller with
+    /// a later, merged `add esp, N` (several cdecl calls cleaned up at once: `push 0; push 3; call edx; ...;
+    /// call ...; add esp, 0x10`). Scans forward over straight-line code; calls in between are assumed to clean
+    /// up after themselves the same way unless they are direct callees with a known `ret N`.
+    fn merged_cleanup(&mut self, img: &Image, instrs: &[Instruction], idx: usize, pushed: u16) -> bool {
+        if pushed == 0 {
+            return false;
+        }
+        let mut extra: i64 = 0;
+        for i in instrs.iter().skip(idx + 1).take(64) {
+            let reg0 = i.op_count() > 0 && i.op0_kind() == OpKind::Register;
+            match i.mnemonic() {
+                Mnemonic::Add if reg0 && i.op0_register() == Register::ESP => {
+                    if i.op1_kind() == OpKind::Register {
+                        return false;
+                    }
+                    let n = i.immediate(1) as i32 as i64;
+                    return n >= pushed as i64 + extra.max(0);
+                }
+                Mnemonic::Push => extra += 4,
+                Mnemonic::Pushad | Mnemonic::Pushfd => return false,
+                Mnemonic::Pop => extra -= 4,
+                Mnemonic::Sub | Mnemonic::Mov | Mnemonic::Lea | Mnemonic::And
+                    if reg0 && i.op0_register() == Register::ESP => return false,
+                Mnemonic::Leave => return false,
+                _ => {}
+            }
+            match i.flow_control() {
+                FlowControl::Next => {}
+                FlowControl::Call if i.op0_kind() == OpKind::NearBranch32 => {
+                    let t = i.near_branch_target() as usize;
+                    if image::in_text(t) {
+                        let rn = self.overrides.get(&t).and_then(|o| o.ret_n).unwrap_or_else(|| self.summarize(img, t, 0).ret_n);
+                        extra -= rn as i64;
+                    }
+                }
+                FlowControl::IndirectCall => {}
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn pop_by_epilogue(&mut self, img: &Image, instrs: &[Instruction], idx: usize) -> Option<u16> {
         // Bytes one instruction adds to the stack depth (None: unknown effect).
         let delta = |this: &mut Analyzer, i: &Instruction| -> Option<i64> {
@@ -518,9 +561,13 @@ impl Analyzer {
                     // Stack cleanup: a cdecl site cleans up after the call; otherwise the callee pops what was
                     // pushed for it (counted back to the previous call or ESP adjustment).
                     let mut pop = 0u16;
-                    let cdecl = instrs.get(idx + 1).is_some_and(|n| {
+                    let next_add = instrs.get(idx + 1).is_some_and(|n| {
                         n.mnemonic() == Mnemonic::Add && n.op0_kind() == OpKind::Register && n.op0_register() == Register::ESP
                     });
+                    // A merged cleanup is a guess (calibration may still try the pushed counts); `add esp` right after
+                    // the call is certain.
+                    let merged = !next_add && self.merged_cleanup(img, &instrs, idx, pushes_before(idx));
+                    let cdecl = next_add || merged;
                     if !cdecl {
                         for (k, p) in instrs[..idx].iter().enumerate().rev() {
                             if p.flow_control() != FlowControl::Next {
@@ -547,7 +594,7 @@ impl Analyzer {
                         }
                     }
                     info.indirect_sites.push((ins.next_ip() as u32, pop));
-                    info.site_push_bound.push(if cdecl { 0 } else { pushes_before(idx).max(pop) });
+                    info.site_push_bound.push(if next_add { 0 } else { pushes_before(idx).max(pop) });
                     if ins.op0_kind() == OpKind::Memory
                         && ins.memory_base() == Register::None
                         && ins.memory_index() == Register::None

@@ -468,7 +468,17 @@ pub fn steer(env: &mut Env, e: &RegEntry, info: &FnInfo, pool: &mut Vec<(u64, Wo
         r = splitmix(r);
         r
     };
-    while (covered.iter().any(|c| !*c) || s.clean < need) && s.tries < 4000 && t0.elapsed().as_secs() < 12 {
+    let dbg = std::env::var("SR2J_STEERDBG").is_ok();
+    let veh_dbg = dbg && std::env::var("SR2J_VEHDBG").is_ok();
+    // Tries since a try last reached a new block: steering stops once 1000 in a row gained nothing (it used to run
+    // all 4000 tries on functions whose last blocks it cannot reach; most of the judge's time went there).
+    let mut stale = 0u32;
+    while (covered.iter().any(|c| !*c) || s.clean < need)
+        && s.tries < 4000
+        && (stale < 1000 || s.clean < need)
+        && t0.elapsed().as_secs() < 12
+    {
+        stale += 1;
         // Two worlds drawn; the one whose run made more comparisons (it got further) is mutated.
         let mut i = (next() % pool.len() as u64) as usize;
         {
@@ -519,11 +529,10 @@ pub fn steer(env: &mut Env, e: &RegEntry, info: &FnInfo, pool: &mut Vec<(u64, Wo
             }
         }
         s.tries += 1;
-        if std::env::var("SR2J_STEERDBG").is_ok() {
+        if dbg {
             println!("    steer try {} seed {seed:#x}: {loc:?} = {v:#x}", s.tries);
         }
-        let dbg = std::env::var("SR2J_STEERDBG").is_ok();
-        sys::VEH_DBG.store(dbg && std::env::var("SR2J_VEHDBG").is_ok(), std::sync::atomic::Ordering::Relaxed);
+        sys::VEH_DBG.store(veh_dbg, std::sync::atomic::Ordering::Relaxed);
         let mut res = crate::judge::run_case(env, e, info, seed, dbg, &w2);
         // The new path crashed: repair it (valid pointers where the crash came from) and compare again.
         if matches!(res, crate::judge::CaseResult::BothFault) {
@@ -560,6 +569,7 @@ pub fn steer(env: &mut Env, e: &RegEntry, info: &FnInfo, pool: &mut Vec<(u64, Wo
                 let gain = covered.iter().filter(|c| **c).count() > before;
                 if gain {
                     s.gained += 1;
+                    stale = 0;
                 }
                 // Keep worlds that reached new blocks, and (while clean cases are short) every clean one.
                 if (gain || s.clean <= need) && pool.len() < 256 {

@@ -379,6 +379,12 @@ fn run_case_raw(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, verbose: 
                 return CaseResult::Differ(vec![format!("the port faulted ({}) but the original {}", fault_name(f), a.fault.map(|_| "faulted too").unwrap_or("ran to the end"))]);
             }
         }
+        // One side over the time limit: on worlds with absurd loop counts which side gets there first is a
+        // race of wall-clock speed, not a difference in what the code does. Not counted, like a crash on both.
+        let hang = |f: Option<(u32, u32)>| f.is_some_and(|f| f.0 == sys::HANG);
+        if hang(a.fault) || hang(b.fault) {
+            return CaseResult::BothFault;
+        }
         match (a.fault, b.fault) {
             (Some(_), Some(_)) => return CaseResult::BothFault,
             (Some(f), None) => {

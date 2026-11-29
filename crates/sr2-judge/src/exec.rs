@@ -272,11 +272,49 @@ pub struct RunResult {
     pub poison: Vec<u32>,
 }
 
+/// Fill the 32 KB below the arguments from `seed`: zeros and small numbers, marker-like constants (0x5352324D
+/// "M2RS", 0xCDCDCDCD, 0xCCCCCCCC), return addresses into the game's code and into the judge's own (stubs, the
+/// run's exit), stack and arena pointers, and random words. SR2J_ZEROSTACK=1 restores the old zeroed stack.
+fn poison_stack(seed: u64) {
+    let base = ESP_IN - 0x8000;
+    let n = 0x8000 / 4;
+    unsafe {
+        if std::env::var_os("SR2J_ZEROSTACK").is_some() {
+            std::ptr::write_bytes(base as *mut u8, 0, 0x8000);
+            return;
+        }
+        let p = base as *mut u32;
+        let exit = after_call as *const () as usize as u32;
+        let mut r = stubs::splitmix(seed ^ 0x5374_6B50_6F69_736E);
+        for k in 0..n {
+            r = stubs::splitmix(r);
+            let v = (r >> 32) as u32;
+            *p.add(k) = match r % 16 {
+                0..=3 => 0,
+                4 => 1,
+                5 => v % 64,
+                6 => 0x5352_324D,
+                7 => 0xCDCD_CDCD,
+                8 => 0xCCCC_CCCC,
+                9 => 0x0040_1000 + v % 0x009A_F000, // the game's code
+                10 => stubs::STUB_BASE as u32 + (v % 64) * stubs::STUB_SLOT as u32,
+                11 => exit,
+                12 => (base + (v as usize % 0x8000)) as u32 & !3, // a pointer into this stack
+                13 => crate::world::ARENA_BASE as u32 + (v % (crate::world::PTR_SPAN as u32 / 4)) * 4,
+                14 => 0xFFFF_FFFF,
+                _ => v,
+            };
+        }
+    }
+}
+
 /// Run `target` once in `world`'s register / stack state. The caller restores memory around it.
 pub fn run(target: usize, w: &World, seed: u64) -> RunResult {
     unsafe {
-        // Stack: zero the working area below the arguments, then the arguments.
-        std::ptr::write_bytes((ESP_IN - 0x8000) as *mut u8, 0, 0x8000);
+        // Stack: fill the working area below the arguments with leftovers of the kinds a real stack holds (the
+        // same for both runs of a case), then the arguments. A zeroed stack hid code that reads stale words: a
+        // wrapper that searched its own frame for a marker word passed here and crashed in the game.
+        poison_stack(seed);
         *(ESP_IN as *mut u32) = after_call as *const () as usize as u32;
         for (k, v) in w.stack.iter().enumerate() {
             *((ESP_IN + 4 + k * 4) as *mut u32) = *v;
