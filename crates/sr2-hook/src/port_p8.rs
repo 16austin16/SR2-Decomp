@@ -1,14 +1,3628 @@
-//! Ported functions (filled by a porting agent).
+//! Round 10 port module p8: small class methods (vtable slots), filters, mempools, image writers and
+//! assorted small game functions. Every address is pinned to its whole original body by
+//! `replace_pinned`.
+//!
+//! Checks: the shared judge (`sr2-judge`) is the acceptance test; every port keeps the register
+//! flow of the original (ECX / EDX leftovers, partial EAX writes) and calls the original callees by
+//! address through `St` (a full register file) so the registers a callee leaves flow on exactly.
+//!
+//! Every thunk saves XMM0-7 and `pushad`s; the Rust body edits the saved registers, `popad`
+//! restores them. A port returning on ST0 returns an f32 / f64 from its Rust body.
 
 #![allow(unused_imports)]
+
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::portlib::*;
 use crate::{detour, log};
 
+const CAP: u32 = 1 << 24;
+
+#[inline(always)]
+fn count(i: usize) {
+    let c = &CNT[i];
+    if c.load(Ordering::Relaxed) < CAP {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+const NO_FREE_FLAG: usize = 0x0252_7BF7; // byte: 1 = the CRT free is skipped
+const IMP_ENTER: usize = 0x00DB_80CC; // import slot: lock
+const IMP_LEAVE: usize = 0x00DB_80D0; // import slot: unlock
+const LOCK_ARG: u32 = 0x0347_ADE4;
+const FREE: usize = 0x00CD_E870; // EAX = pointer; clobbers ECX / EDX
+
+/// The general registers as a straight-line asm function would hold them (see port_small_c.rs).
+/// `call` runs a game function with exactly these registers and leaves in the struct what the
+/// callee left; `st0` receives the x87 result of `callf`.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct St {
+    eax: u32,
+    ecx: u32,
+    edx: u32,
+    ebx: u32,
+    esi: u32,
+    edi: u32,
+    ebp: u32,
+    st0: [u32; 2],
+}
+
+impl St {
+    #[inline(always)]
+    fn of(r: &Pushad) -> St {
+        St { eax: r.eax, ecx: r.ecx, edx: r.edx, ebx: r.ebx, esi: r.esi, edi: r.edi, ebp: r.ebp, st0: [0; 2] }
+    }
+
+    /// Call a game function by address; returns its EAX.
+    #[inline(always)]
+    unsafe fn call(&mut self, f: usize, args: &[u32]) -> u32 {
+        unsafe { call_regs_st(f, self, args, 0) };
+        self.eax
+    }
+
+    /// Call through a function pointer read from game memory.
+    #[inline(always)]
+    unsafe fn calli(&mut self, f: u32, args: &[u32]) -> u32 {
+        unsafe { call_regs_st(f as usize, self, args, 0) };
+        self.eax
+    }
+
+    /// Call a game function that returns on ST0 (the result lands in `st0`).
+    #[inline(always)]
+    unsafe fn callf(&mut self, f: usize, args: &[u32]) -> f64 {
+        unsafe { call_regs_st(f, self, args, 1) };
+        f64::from_bits(self.st0[0] as u64 | (self.st0[1] as u64) << 32)
+    }
+
+    /// Call a game function taking its argument on ST0 and returning on ST0.
+    #[inline(always)]
+    unsafe fn callf_in(&mut self, f: usize, arg: f64, args: &[u32]) -> f64 {
+        let b = arg.to_bits();
+        self.st0 = [b as u32, (b >> 32) as u32];
+        unsafe { call_regs_st(f, self, args, 2) };
+        f64::from_bits(self.st0[0] as u64 | (self.st0[1] as u64) << 32)
+    }
+
+    /// Hand the register file back to the caller of the thunk (EAX, ECX, EDX and the pass-through
+    /// EBX / EDI / EBP; ESI stays with the caller).
+    #[inline(always)]
+    fn out(&self, r: &mut Pushad) {
+        r.eax = self.eax;
+        r.ecx = self.ecx;
+        r.edx = self.edx;
+        r.ebx = self.ebx;
+        r.edi = self.edi;
+        r.ebp = self.ebp;
+    }
+}
+
+#[inline(never)]
+unsafe fn call_regs_st(f: usize, st: &mut St, args: &[u32], fl: u8) {
+    let mut a8 = [0u32; 8];
+    a8[..args.len()].copy_from_slice(args);
+    let block: [u32; 3] = [f as u32, a8.as_ptr() as u32, st as *mut St as u32];
+    unsafe {
+        if fl == 2 {
+            // the callee takes its argument in ST0 (the value in `st0`) and returns on ST0
+            std::arch::asm!(
+                "push ebx", "push esi", "push edi", "push ebp",
+                "push dword ptr [eax + 8]",
+                "push dword ptr fs:[0x14]",
+                "mov ebx, eax",
+                "mov fs:[0x14], esp",
+                "push dword ptr [ebx]",
+                "mov esi, [ebx + 4]",
+                "mov ecx, 8",
+                "2:",
+                "push dword ptr [esi + ecx*4 - 4]",
+                "dec ecx",
+                "jnz 2b",
+                "mov ebx, [ebx + 8]",
+                "fld qword ptr [ebx + 28]",
+                "mov eax, [ebx]", "mov ecx, [ebx + 4]", "mov edx, [ebx + 8]",
+                "mov esi, [ebx + 16]", "mov edi, [ebx + 20]", "mov ebp, [ebx + 24]", "mov ebx, [ebx + 12]",
+                "call dword ptr [esp + 32]",
+                "push edi",
+                "mov edi, fs:[0x14]",
+                "mov edi, [edi + 4]",
+                "mov [edi], eax", "mov [edi + 4], ecx", "mov [edi + 8], edx", "mov [edi + 12], ebx",
+                "mov [edi + 16], esi", "mov [edi + 24], ebp",
+                "fstp qword ptr [edi + 28]",
+                "pop dword ptr [edi + 20]",
+                "mov esp, fs:[0x14]",
+                "pop dword ptr fs:[0x14]",
+                "add esp, 4",
+                "pop ebp", "pop edi", "pop esi", "pop ebx",
+                inout("eax") block.as_ptr() => _, lateout("ecx") _, lateout("edx") _,
+                clobber_abi("C"),
+            );
+        } else if fl == 1 {
+            std::arch::asm!(
+                "push ebx", "push esi", "push edi", "push ebp",
+                "push dword ptr [eax + 8]",
+                "push dword ptr fs:[0x14]",
+                "mov ebx, eax",
+                "mov fs:[0x14], esp",
+                "push dword ptr [ebx]",
+                "mov esi, [ebx + 4]",
+                "mov ecx, 8",
+                "2:",
+                "push dword ptr [esi + ecx*4 - 4]",
+                "dec ecx",
+                "jnz 2b",
+                "mov ebx, [ebx + 8]",
+                "mov eax, [ebx]", "mov ecx, [ebx + 4]", "mov edx, [ebx + 8]",
+                "mov esi, [ebx + 16]", "mov edi, [ebx + 20]", "mov ebp, [ebx + 24]", "mov ebx, [ebx + 12]",
+                "call dword ptr [esp + 32]",
+                "push edi",
+                "mov edi, fs:[0x14]",
+                "mov edi, [edi + 4]",
+                "mov [edi], eax", "mov [edi + 4], ecx", "mov [edi + 8], edx", "mov [edi + 12], ebx",
+                "mov [edi + 16], esi", "mov [edi + 24], ebp",
+                "fstp qword ptr [edi + 28]",
+                "pop dword ptr [edi + 20]",
+                "mov esp, fs:[0x14]",
+                "pop dword ptr fs:[0x14]",
+                "add esp, 4",
+                "pop ebp", "pop edi", "pop esi", "pop ebx",
+                inout("eax") block.as_ptr() => _, lateout("ecx") _, lateout("edx") _,
+                clobber_abi("C"),
+            );
+        } else {
+            std::arch::asm!(
+                "push ebx", "push esi", "push edi", "push ebp",
+                "push dword ptr [eax + 8]",
+                "push dword ptr fs:[0x14]",
+                "mov ebx, eax",
+                "mov fs:[0x14], esp",
+                "push dword ptr [ebx]",
+                "mov esi, [ebx + 4]",
+                "mov ecx, 8",
+                "2:",
+                "push dword ptr [esi + ecx*4 - 4]",
+                "dec ecx",
+                "jnz 2b",
+                "mov ebx, [ebx + 8]",
+                "mov eax, [ebx]", "mov ecx, [ebx + 4]", "mov edx, [ebx + 8]",
+                "mov esi, [ebx + 16]", "mov edi, [ebx + 20]", "mov ebp, [ebx + 24]", "mov ebx, [ebx + 12]",
+                "call dword ptr [esp + 32]",
+                "push edi",
+                "mov edi, fs:[0x14]",
+                "mov edi, [edi + 4]",
+                "mov [edi], eax", "mov [edi + 4], ecx", "mov [edi + 8], edx", "mov [edi + 12], ebx",
+                "mov [edi + 16], esi", "mov [edi + 24], ebp",
+                "pop dword ptr [edi + 20]",
+                "mov esp, fs:[0x14]",
+                "pop dword ptr fs:[0x14]",
+                "add esp, 4",
+                "pop ebp", "pop edi", "pop esi", "pop ebx",
+                inout("eax") block.as_ptr() => _, lateout("ecx") _, lateout("edx") _,
+                clobber_abi("C"),
+            );
+        }
+    }
+}
+
+/// The `pushad` block, lowest address first.
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // not every register is read
+struct Pushad {
+    edi: u32,
+    esi: u32,
+    ebp: u32,
+    esp: u32,
+    ebx: u32,
+    edx: u32,
+    ecx: u32,
+    eax: u32,
+}
+
+/// `pushad`, XMM0-7 saved, `f(&mut block, &stack args)`, XMM0-7 restored, `popad`, `ret N`.
+macro_rules! thunk {
+    ($name:ident, $f:ident, $ret:literal) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            std::arch::naked_asm!(
+                "pushad",
+                "sub esp, 128",
+                "movups xmmword ptr [esp], xmm0",
+                "movups xmmword ptr [esp + 16], xmm1",
+                "movups xmmword ptr [esp + 32], xmm2",
+                "movups xmmword ptr [esp + 48], xmm3",
+                "movups xmmword ptr [esp + 64], xmm4",
+                "movups xmmword ptr [esp + 80], xmm5",
+                "movups xmmword ptr [esp + 96], xmm6",
+                "movups xmmword ptr [esp + 112], xmm7",
+                "lea eax, [esp + 128]",
+                "lea ecx, [esp + 164]",
+                "push ecx",
+                "push eax",
+                "call {f}",
+                "add esp, 8",
+                "movups xmm0, xmmword ptr [esp]",
+                "movups xmm1, xmmword ptr [esp + 16]",
+                "movups xmm2, xmmword ptr [esp + 32]",
+                "movups xmm3, xmmword ptr [esp + 48]",
+                "movups xmm4, xmmword ptr [esp + 64]",
+                "movups xmm5, xmmword ptr [esp + 80]",
+                "movups xmm6, xmmword ptr [esp + 96]",
+                "movups xmm7, xmmword ptr [esp + 112]",
+                "add esp, 128",
+                "popad",
+                $ret,
+                f = sym $f,
+            )
+        }
+    };
+}
+
+/// The CRT `delete` tail with the registers the original has at each call: AL / CL = the flag byte
+/// (`reg` = 0 for EAX, 1 for ECX), then the lock, `free(ptr in EAX)`, the unlock.
+unsafe fn free_tail(s: &mut St, ptr: u32, reg: u8) {
+    unsafe {
+        let flag = rb(NO_FREE_FLAG);
+        if reg == 0 {
+            s.eax = (s.eax & !0xFF) | flag as u32;
+        } else {
+            s.ecx = (s.ecx & !0xFF) | flag as u32;
+        }
+        if flag == 1 {
+            return;
+        }
+        s.calli(rd(IMP_ENTER), &[LOCK_ARG]);
+        s.eax = ptr;
+        s.call(FREE, &[]);
+        s.calli(rd(IMP_LEAVE), &[LOCK_ARG]);
+    }
+}
+
+#[inline(always)]
+fn lo(v: u32, b: u32) -> u32 {
+    (v & !0xFF) | (b & 0xFF)
+}
+
+// =================================================================================================
+// Batch 1
+// =================================================================================================
+
+// --- script_vehicle / fober_lock_free_queue ------------------------------------------------------
+
+extern "C" fn e_a6ed00(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_A6ED00);
+        r.eax = rd(r.ecx as usize + 0xB8);
+    }
+}
+thunk!(t_a6ed00, e_a6ed00, "ret");
+
+// push ecx; call 0xa6f490 (stdcall, one argument); ret
+extern "C" fn e_a6f590(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_A6F590);
+        let mut s = St::of(r);
+        s.call(0x00A6_F490, &[r.ecx]);
+        s.out(r);
+    }
+}
+thunk!(t_a6f590, e_a6f590, "ret");
+
+// loop: call vtable slot 2 (ECX = this) until it returns 0
+extern "C" fn e_a74f30(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_A74F30);
+        let this = r.ecx;
+        let mut s = St::of(r);
+        loop {
+            let vt = rd(this as usize);
+            let f = rd(vt as usize + 8);
+            s.eax = vt;
+            s.edx = f;
+            s.ecx = this;
+            s.esi = this;
+            s.calli(f, &[]);
+            if s.eax == 0 {
+                break;
+            }
+        }
+        s.out(r);
+    }
+}
+thunk!(t_a74f30, e_a74f30, "ret");
+
+// --- vehicle_light_manager -----------------------------------------------------------------------
+
+// vf17(float v): store v into [node + 0x34] over the circular list at [this + 0xC]
+extern "C" fn e_ad4db0(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_AD4DB0);
+        let this = r.ecx as usize;
+        let mut p = rd(this + 0xC);
+        r.eax = p;
+        if p == 0 {
+            return;
+        }
+        let mut bits = rd(a as usize);
+        if (bits & 0x7F80_0000) == 0x7F80_0000 && (bits & 0x007F_FFFF) != 0 {
+            bits |= 0x0040_0000; // fld quiets a signalling NaN
+        }
+        loop {
+            wd(p as usize + 0x34, bits);
+            p = rd(p as usize + 0x5C);
+            r.eax = p;
+            if p == rd(this + 0xC) || p == 0 {
+                break;
+            }
+        }
+    }
+}
+thunk!(t_ad4db0, e_ad4db0, "ret 4");
+
+// vf18(): for each node without bit 0 of [+0x54] and with [+0x2c] != 0, [[+0x2c] + 0x58] = this->vf16(node)
+extern "C" fn e_ad4dd0(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_AD4DD0);
+        let this = r.ecx;
+        let edi0 = r.edi;
+        let mut s = St::of(r);
+        let mut n = rd(this as usize + 0xC);
+        if n != 0 {
+            loop {
+                if rb(n as usize + 0x54) & 1 == 0 && rd(n as usize + 0x2C) != 0 {
+                    let vt = rd(this as usize);
+                    let f = rd(vt as usize + 0x40);
+                    s.eax = vt;
+                    s.edx = f;
+                    s.ecx = this;
+                    s.esi = n;
+                    s.edi = this;
+                    let v = s.callf(f as usize, &[n]);
+                    s.eax = rd(n as usize + 0x2C);
+                    wf(s.eax as usize + 0x58, v as f32);
+                }
+                n = rd(n as usize + 0x5C);
+                if n == rd(this as usize + 0xC) || n == 0 {
+                    break;
+                }
+            }
+        }
+        s.out(r);
+        r.edi = edi0;
+    }
+}
+thunk!(t_ad4dd0, e_ad4dd0, "ret");
+
+extern "C" fn e_ad4e20(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_AD4E20);
+        let edx = rd(r.ecx as usize + 0x10);
+        r.edx = edx;
+        let mut ecx = rd(edx as usize + 0x904C);
+        r.eax = edx;
+        'done: {
+            if ecx == 0 {
+                break 'done;
+            }
+            ecx = rd(ecx as usize + 4);
+            if ecx == 0 {
+                break 'done;
+            }
+            let e = rd(((ecx & 0xFFF) << 4) as usize + 0x0214_9C64);
+            r.eax = e;
+            if e == 0 {
+                r.eax = edx;
+                break 'done;
+            }
+            if rd(e as usize + 0x44) != ecx || rd(e as usize + 0x4C) != 5 {
+                r.eax = edx;
+            }
+        }
+        r.ecx = ecx;
+    }
+}
+thunk!(t_ad4e20, e_ad4e20, "ret");
+
+// vehicle_turn_signal_manager::vf21(a0, a1 byte, a2, a3): init fields, then this->vf12(a2, a3)
+extern "C" fn e_ad5e30(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_AD5E30);
+        let this = r.ecx as usize;
+        let (a0, a1, a2, a3) = (rd(a as usize), rd(a as usize + 4), rd(a as usize + 8), rd(a as usize + 12));
+        wd(this + 0x10, a0);
+        wd(this + 8, 0);
+        wd(this + 0xC, 0);
+        wb(this + 4, 0);
+        for o in [0x14usize, 0x18, 0x1C, 0x20, 0x24] {
+            wd(this + o, 0xFFFF_FFFF);
+        }
+        wb(this + 0x2C, a1 as u8);
+        wd(this + 0x14, rd(0x00E8_77A4));
+        wd(this + 0x18, rd(0x00E8_77AC));
+        wd(this + 0x1C, rd(0x00E8_77B4));
+        wd(this + 0x20, rd(0x00E8_77BC));
+        wd(this + 0x24, rd(0x00E8_77C4));
+        let mut s = St::of(r);
+        let vt = rd(this);
+        let f = rd(vt as usize + 0x30);
+        s.eax = a2;
+        s.edx = f;
+        s.ecx = this as u32;
+        s.calli(f, &[a2, a3]);
+        s.out(r);
+    }
+}
+thunk!(t_ad5e30, e_ad5e30, "ret 0x10");
+
+// --- NeverCollideFilter / Clear1nTracksFilter stubs ----------------------------------------------
+
+macro_rules! filt {
+    ($e:ident, $t:ident, $i:expr, $ret:literal, $v:expr) => {
+        extern "C" fn $e(r: &mut Pushad, a: *const u32) {
+            unsafe {
+                count($i);
+                let p = rd(a as usize);
+                wb(p as usize, $v);
+                r.eax = p;
+            }
+        }
+        thunk!($t, $e, $ret);
+    };
+}
+filt!(e_ba9b60, t_ba9b60, IDX_BA9B60, "ret 0xc", 0);
+filt!(e_ba9b70, t_ba9b70, IDX_BA9B70, "ret 0x18", 0);
+filt!(e_ba9b80, t_ba9b80, IDX_BA9B80, "ret 0x20", 0);
+filt!(e_ba9b90, t_ba9b90, IDX_BA9B90, "ret 0x14", 0);
+filt!(e_ba9ba0, t_ba9ba0, IDX_BA9BA0, "ret 0xc", 0);
+filt!(e_ba9c60, t_ba9c60, IDX_BA9C60, "ret 0xc", 1);
+filt!(e_ba9d30, t_ba9d30, IDX_BA9D30, "ret 0x14", 1);
+filt!(e_ba9d40, t_ba9d40, IDX_BA9D40, "ret 0xc", 1);
+
+// `sub ecx, N; jmp target` (the target is a scalar deleting destructor taking one flag argument)
+macro_rules! adj_jmp {
+    ($e:ident, $t:ident, $i:expr, $sub:expr, $target:expr) => {
+        extern "C" fn $e(r: &mut Pushad, a: *const u32) {
+            unsafe {
+                count($i);
+                let mut s = St::of(r);
+                s.ecx = r.ecx.wrapping_sub($sub);
+                s.call($target, &[rd(a as usize)]);
+                s.out(r);
+                r.esi = s.esi;
+            }
+        }
+        thunk!($t, $e, "ret 4");
+    };
+}
+adj_jmp!(e_ba9e70, t_ba9e70, IDX_BA9E70, 0x14, 0x00BA_9DE0);
+adj_jmp!(e_ba9e90, t_ba9e90, IDX_BA9E90, 0x0C, 0x00BA_9D50);
+adj_jmp!(e_ba9eb0, t_ba9eb0, IDX_BA9EB0, 0x10, 0x00BA_9D50);
+adj_jmp!(e_ba9ec0, t_ba9ec0, IDX_BA9EC0, 0x14, 0x00BA_9D50);
+adj_jmp!(e_ba9ed0, t_ba9ed0, IDX_BA9ED0, 0x08, 0x00BA_9DE0);
+adj_jmp!(e_ba9ee0, t_ba9ee0, IDX_BA9EE0, 0x0C, 0x00BA_9DE0);
+adj_jmp!(e_ba9ef0, t_ba9ef0, IDX_BA9EF0, 0x10, 0x00BA_9DE0);
+
+// --- vint_object_factory_imp<>::vf5(callback): count the leading nodes the callback accepts -----------
+
+macro_rules! vf5 {
+    ($e:ident, $t:ident, $i:expr) => {
+        extern "C" fn $e(r: &mut Pushad, a: *const u32) {
+            unsafe {
+                count($i);
+                let cb = rd(a as usize);
+                if cb == 0 {
+                    r.eax = 0;
+                    return;
+                }
+                let mut s = St::of(r);
+                s.edi = r.ecx;
+                s.ebp = cb;
+                s.esi = rd(s.edi as usize + 8);
+                s.ebx = 0;
+                while s.esi != 0 {
+                    let n = s.esi;
+                    s.calli(cb, &[n]);
+                    if s.eax & 0xFF == 0 {
+                        break;
+                    }
+                    s.esi = rd(s.esi as usize + 0x14);
+                    s.ebx = s.ebx.wrapping_add(1);
+                    if s.esi == rd(s.edi as usize + 8) || s.esi == 0 {
+                        break;
+                    }
+                }
+                r.eax = s.ebx;
+                r.ecx = s.ecx;
+                r.edx = s.edx;
+            }
+        }
+        thunk!($t, $e, "ret 4");
+    };
+}
+vf5!(e_b9ccd0, t_b9ccd0, IDX_B9CCD0);
+vf5!(e_b9d5d0, t_b9d5d0, IDX_B9D5D0);
+vf5!(e_ba0200, t_ba0200, IDX_BA0200);
+vf5!(e_ba1720, t_ba1720, IDX_BA1720);
+vf5!(e_ba2640, t_ba2640, IDX_BA2640);
+vf5!(e_ba45c0, t_ba45c0, IDX_BA45C0);
+vf5!(e_ba4b90, t_ba4b90, IDX_BA4B90);
+vf5!(e_ba5390, t_ba5390, IDX_BA5390);
+vf5!(e_ba60b0, t_ba60b0, IDX_BA60B0);
+vf5!(e_ba6880, t_ba6880, IDX_BA6880);
+vf5!(e_ba6f60, t_ba6f60, IDX_BA6F60);
+
+// --- vint_callback_native / vint_element_text ----------------------------------------------------
+
+// vf1(a0, a1, a2, a3): if [this + 0x28] == 0 return 0, else cdecl call [this + 0x28](a0, a1, a2, a3)
+extern "C" fn e_ba0a40(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_BA0A40);
+        let f = rd(r.ecx as usize + 0x28);
+        if f == 0 {
+            r.eax = lo(f, 0);
+            return;
+        }
+        let (a0, a1, a2, a3) = (rd(a as usize), rd(a as usize + 4), rd(a as usize + 8), rd(a as usize + 12));
+        let mut s = St::of(r);
+        s.eax = f;
+        s.ecx = a1;
+        s.edx = a0;
+        s.calli(f, &[a0, a1, a2, a3]);
+        s.out(r);
+    }
+}
+thunk!(t_ba0a40, e_ba0a40, "ret 0x10");
+
+// vf6(a0, a1): if (this->vf?(a0)) [this + 0x28] = a1
+extern "C" fn e_ba0a70(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_BA0A70);
+        let (a0, a1) = (rd(a as usize), rd(a as usize + 4));
+        let this = r.ecx;
+        let mut s = St::of(r);
+        s.eax = a0;
+        s.esi = this;
+        s.call(0x00BA_0780, &[a0]);
+        if s.eax & 0xFF == 0 {
+            s.out(r);
+            return;
+        }
+        s.ecx = a1;
+        wd(this as usize + 0x28, a1);
+        s.eax = lo(s.eax, 1);
+        s.out(r);
+    }
+}
+thunk!(t_ba0a70, e_ba0a70, "ret 8");
+
+extern "C" fn e_ba2860(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_BA2860);
+        r.eax = ((rb(r.ecx as usize + 0xF0) as u32) >> 1) & 1;
+    }
+}
+thunk!(t_ba2860, e_ba2860, "ret");
+
+extern "C" fn e_ba2880(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_BA2880);
+        let mut s = St::of(r);
+        s.esi = r.ecx;
+        s.call(0x00BA_2CC0, &[]);
+        s.out(r);
+    }
+}
+thunk!(t_ba2880, e_ba2880, "ret");
+
+extern "C" fn e_ba3c10(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_BA3C10);
+        if rd(r.ecx as usize + 0xD4) == 0 {
+            r.eax = lo(r.eax, 0);
+            return;
+        }
+        let p = rd(a as usize);
+        wd(p as usize, 0);
+        r.eax = lo(p, 1);
+    }
+}
+thunk!(t_ba3c10, e_ba3c10, "ret 4");
+
+extern "C" fn e_ba3c50(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_BA3C50);
+        if rd(r.ecx as usize + 0xD4) == 0 {
+            r.eax = lo(r.eax, 0);
+            return;
+        }
+        let p = rd(a as usize);
+        r.ecx = p;
+        let v = rd(p as usize);
+        r.eax = v;
+        if (v as i32) < 0x20 {
+            let n = v.wrapping_add(1);
+            wd(p as usize, n);
+            r.eax = lo(n, 1);
+        } else {
+            r.eax = lo(v, 0);
+        }
+    }
+}
+thunk!(t_ba3c50, e_ba3c50, "ret 4");
+
+// --- mempool family ------------------------------------------------------------------------------
+
+extern "C" fn e_bf4aa0(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_BF4AA0);
+        let v = rd(r.ecx as usize + 0x4C);
+        wd(r.ecx as usize + 0x50, v);
+        r.eax = v;
+    }
+}
+thunk!(t_bf4aa0, e_bf4aa0, "ret");
+
+// vf23: if ([this+4] != 1 && this->vf1()) { [this+0x44] = [this+0x48] = 0; return true } return false
+extern "C" fn e_bf4b20(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_BF4B20);
+        let this = r.ecx;
+        let flag = rb(this as usize + 4);
+        let eax1 = lo(r.eax, flag as u32);
+        if flag == 1 {
+            r.eax = lo(eax1, 0);
+            return;
+        }
+        let mut s = St::of(r);
+        let vt = rd(this as usize);
+        let f = rd(vt as usize + 4);
+        s.eax = f;
+        s.edx = vt;
+        s.esi = this;
+        s.calli(f, &[]);
+        if s.eax & 0xFF == 0 {
+            s.eax = lo(s.eax, 0);
+            s.out(r);
+            return;
+        }
+        wd(this as usize + 0x44, 0);
+        wd(this as usize + 0x48, 0);
+        s.eax = 1;
+        s.out(r);
+    }
+}
+thunk!(t_bf4b20, e_bf4b20, "ret");
+
+
+// =================================================================================================
+// Batch 2
+// =================================================================================================
+
+// --- mempool / writers ---------------------------------------------------------------------------
+
+// static_mempool_base::vf9(ptr): [base, base + len) contains ptr
+extern "C" fn e_c00f20(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_C00F20);
+        let this = r.ecx as usize;
+        let base = rd(this + 0x38);
+        let p = rd(a as usize);
+        r.edx = p;
+        if p < base {
+            r.eax = lo(base, 0);
+            return;
+        }
+        let end = rd(this + 0x3C).wrapping_add(base);
+        r.ecx = end;
+        r.eax = lo(base, (p < end) as u32);
+    }
+}
+thunk!(t_c00f20, e_c00f20, "ret 4");
+
+extern "C" fn e_c0bda0(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_C0BDA0);
+        let this = r.ecx as usize;
+        let base = rd(this + 0x38);
+        let p = rd(a as usize);
+        r.edx = p;
+        if p < base {
+            r.eax = lo(base, 0);
+            return;
+        }
+        let end = rd(this + 0x3C).wrapping_add(base);
+        r.ecx = end;
+        r.eax = lo(base, (p < end) as u32);
+    }
+}
+thunk!(t_c0bda0, e_c0bda0, "ret 4");
+
+extern "C" fn e_c16710(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_C16710);
+        r.eax = rd(r.ecx as usize + 0xC8);
+    }
+}
+thunk!(t_c16710, e_c16710, "ret");
+
+extern "C" fn e_c16720(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_C16720);
+        let this = r.ecx as usize;
+        let eax = rd(this + 0xC4);
+        let ecx = rd(this + 0x78).wrapping_mul(0x25);
+        r.ecx = ecx;
+        r.eax = ecx.wrapping_add(eax.wrapping_mul(4));
+    }
+}
+thunk!(t_c16720, e_c16720, "ret");
+
+// split_page_mempool::vf26(ptr): the block's [+0xC] == 0
+extern "C" fn e_c16ea0(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_C16EA0);
+        let p = rd(a as usize);
+        if p == 0 {
+            r.eax = 0;
+            return;
+        }
+        let mut s = St::of(r);
+        s.eax = p;
+        s.esi = r.ecx.wrapping_add(0x64);
+        s.call(0x00C1_7580, &[p, 0]);
+        if s.eax == 0 {
+            s.eax = 0;
+        } else {
+            let z = (rd(s.eax as usize + 0xC) == 0) as u32;
+            s.eax = lo(s.eax, z);
+        }
+        s.out(r);
+    }
+}
+thunk!(t_c16ea0, e_c16ea0, "ret 4");
+
+// split_page_mempool::vf25(ptr): [block + 4] * [this + 0x4C]
+extern "C" fn e_c16ed0(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_C16ED0);
+        let this = r.ecx;
+        let p = rd(a as usize);
+        if p == 0 {
+            r.eax = 0;
+            return;
+        }
+        let mut s = St::of(r);
+        s.eax = p;
+        s.edi = this;
+        s.esi = this.wrapping_add(0x64);
+        s.call(0x00C1_7580, &[p, 0]);
+        if s.eax == 0 {
+            s.eax = 0;
+        } else {
+            s.eax = rd(s.eax as usize + 4).wrapping_mul(rd(this as usize + 0x4C));
+        }
+        r.eax = s.eax;
+        r.ecx = s.ecx;
+        r.edx = s.edx;
+        r.ebx = s.ebx;
+        r.ebp = s.ebp;
+    }
+}
+thunk!(t_c16ed0, e_c16ed0, "ret 4");
+
+// async_virtual_mempool::vf24: `jmp 0xbfc790`
+extern "C" fn e_c17d20(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_C17D20);
+        let mut s = St::of(r);
+        s.call(0x00BF_C790, &[]);
+        s.out(r);
+        r.esi = s.esi;
+    }
+}
+thunk!(t_c17d20, e_c17d20, "ret");
+
+// image_writer::vf5: free the buffer at [this + 4]
+extern "C" fn e_c20eb0(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_C20EB0);
+        let this = r.ecx;
+        let p = rd(this as usize + 4);
+        let mut s = St::of(r);
+        s.eax = p;
+        s.esi = this;
+        if p != 0 {
+            s.call(0x00BF_DF30, &[p]);
+            wd(this as usize + 4, 0);
+        }
+        s.out(r);
+    }
+}
+thunk!(t_c20eb0, e_c20eb0, "ret");
+
+extern "C" fn e_c20ed0(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_C20ED0);
+        r.eax = (rd(r.ecx as usize + 4) != 0) as u32;
+    }
+}
+thunk!(t_c20ed0, e_c20ed0, "ret");
+
+// image_writer::vf0 / bitmap_writer::vf0 (scalar deleting destructors)
+macro_rules! writer_dtor {
+    ($e:ident, $t:ident, $i:expr, $bitmap:expr) => {
+        extern "C" fn $e(r: &mut Pushad, a: *const u32) {
+            unsafe {
+                count($i);
+                let this = r.ecx;
+                let flag = rd(a as usize);
+                let mut s = St::of(r);
+                s.esi = this;
+                let p = rd(this as usize + 4);
+                s.eax = p;
+                if $bitmap {
+                    wd(this as usize + 0x110, 0);
+                    wd(this as usize + 0x114, 0);
+                }
+                wd(this as usize, 0x00E5_ACE4);
+                if p != 0 {
+                    s.call(0x00BF_DF30, &[p]);
+                    wd(this as usize + 4, 0);
+                }
+                if flag & 1 != 0 {
+                    free_tail(&mut s, this, 0);
+                }
+                s.eax = this;
+                s.out(r);
+            }
+        }
+        thunk!($t, $e, "ret 4");
+    };
+}
+writer_dtor!(e_c1dec0, t_c1dec0, IDX_C1DEC0, false);
+writer_dtor!(e_c1de40, t_c1de40, IDX_C1DE40, true);
+
+// virtual_mempool::vf22(x): if (this->vf?()) [this + 0x70] = x
+extern "C" fn e_bfc830(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_BFC830);
+        let x = rd(a as usize);
+        let this = r.ecx;
+        let mut s = St::of(r);
+        s.esi = x;
+        s.edi = this;
+        s.call(0x00C1_58C0, &[]);
+        if s.eax & 0xFF != 0 {
+            wd(this as usize + 0x70, x);
+        }
+        r.eax = s.eax;
+        r.ecx = s.ecx;
+        r.edx = s.edx;
+        r.ebx = s.ebx;
+        r.ebp = s.ebp;
+    }
+}
+thunk!(t_bfc830, e_bfc830, "ret 4");
+
+extern "C" fn e_bfc850(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_BFC850);
+        let this = r.ecx;
+        let obj = rd(this as usize + 0x70);
+        if rd(obj as usize + 0x2C) != 0 {
+            let mut s = St::of(r);
+            s.esi = obj;
+            s.edi = this;
+            s.call(0x00C1_5930, &[]);
+            if s.eax & 0xFF != 0 {
+                wd(this as usize + 0x70, 0);
+            }
+            r.eax = s.eax;
+            r.ecx = s.ecx;
+            r.edx = s.edx;
+            r.ebx = s.ebx;
+            r.ebp = s.ebp;
+        }
+    }
+}
+thunk!(t_bfc850, e_bfc850, "ret");
+
+// --- vint scalar deleting destructors ------------------------------------------------------------
+
+unsafe fn vint_dtor(r: &mut Pushad, a: *const u32, size: u32, dtor: u32, mode: u8) {
+    unsafe {
+        let this = r.ecx;
+        let flag = rd(a as usize);
+        let mut s = St::of(r);
+        s.ebx = lo(r.ebx, flag);
+        s.esi = this;
+        if flag & 2 != 0 {
+            let cnt = rd(this as usize - 4);
+            let edi = this.wrapping_sub(4);
+            s.eax = cnt;
+            s.edi = edi;
+            s.call(0x0047_C1B0, &[this, size, cnt, dtor]);
+            if flag & 1 != 0 && edi != 0 {
+                free_tail(&mut s, edi, 1);
+            }
+            r.eax = edi;
+            r.ecx = s.ecx;
+            r.edx = s.edx;
+            r.ebp = s.ebp;
+            return;
+        }
+        match mode {
+            1 => {
+                wd(this as usize, 0x00E4_DBF4);
+                s.call(0x00BA_2A80, &[]);
+            }
+            2 => {
+                let edi = this.wrapping_add(0x98);
+                s.edi = edi;
+                s.eax = edi;
+                wd(this as usize, 0x00E4_DF54);
+                s.call(0x00B9_3790, &[]);
+                wd(edi as usize, 0);
+            }
+            _ => {}
+        }
+        wd(this as usize, 0x00E4_D240);
+        if flag & 1 != 0 {
+            s.call(0x00D9_1FD0, &[this]);
+        }
+        r.eax = this;
+        r.ecx = s.ecx;
+        r.edx = s.edx;
+        r.ebp = s.ebp;
+        if mode != 2 {
+            r.edi = s.edi;
+        }
+    }
+}
+
+macro_rules! vdtor {
+    ($e:ident, $t:ident, $i:expr, $size:expr, $dtor:expr, $mode:expr) => {
+        extern "C" fn $e(r: &mut Pushad, a: *const u32) {
+            unsafe {
+                count($i);
+                vint_dtor(r, a, $size, $dtor, $mode);
+            }
+        }
+        thunk!($t, $e, "ret 4");
+    };
+}
+vdtor!(e_b9cd20, t_b9cd20, IDX_B9CD20, 0x98, 0x00B9_C3B0, 0);
+vdtor!(e_b9d620, t_b9d620, IDX_B9D620, 0x64, 0x00B9_CDD0, 0);
+vdtor!(e_ba4be0, t_ba4be0, IDX_BA4BE0, 0x98, 0x00BA_46D0, 0);
+vdtor!(e_ba53e0, t_ba53e0, IDX_BA53E0, 0xA4, 0x00BA_4C80, 0);
+vdtor!(e_ba68d0, t_ba68d0, IDX_BA68D0, 0xA0, 0x00BA_61C0, 0);
+vdtor!(e_ba4610, t_ba4610, IDX_BA4610, 0xF4, 0x00BA_2800, 1);
+vdtor!(e_ba6100, t_ba6100, IDX_BA6100, 0xCC, 0x00BA_5490, 2);
+
+// --- small human / object predicates -------------------------------------------------------------
+
+// eax = human; al = (human && type == 2 && [+0x1178] != 0)
+extern "C" fn e_963580(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_963580);
+        let h = r.eax as usize;
+        let ok = h != 0 && rb(h + 0x3CC) == 2 && rd(h + 0x1178) != 0;
+        r.eax = lo(r.eax, ok as u32);
+    }
+}
+thunk!(t_963580, e_963580, "ret");
+
+extern "C" fn e_96d880(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_96D880);
+        let mut s = St::of(r);
+        let arg = r.eax;
+        s.call(0x0096_F3A0, &[arg]);
+        if s.eax == 0xFFFF_FFFF {
+            s.eax = lo(s.eax, 0);
+        } else {
+            let idx3 = s.eax.wrapping_add(s.eax.wrapping_mul(2));
+            s.ecx = idx3;
+            let v = rd((idx3 as usize).wrapping_mul(4).wrapping_add(0x00E9_0E48)) >> 2;
+            s.eax = lo(v, v & 1);
+        }
+        s.out(r);
+    }
+}
+thunk!(t_96d880, e_96d880, "ret");
+
+// edx = object; scan the 24-entry table at 0x2c29278 (stride 0x1c) for [edx + 0x44]
+extern "C" fn e_98e270(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_98E270);
+        if r.edx == 0 {
+            r.eax = lo(r.eax, 0);
+            return;
+        }
+        let key = rd(r.edx as usize + 0x44);
+        r.edx = key;
+        let mut idx = 0u32;
+        let mut p = 0x02C2_9278u32;
+        loop {
+            if rd(p as usize) == key {
+                r.eax = lo(idx, 1);
+                r.ecx = p;
+                return;
+            }
+            idx += 1;
+            p = p.wrapping_add(0x1C);
+            if (idx as i32) >= 0x18 {
+                break;
+            }
+        }
+        r.eax = lo(idx, 0);
+        r.ecx = p;
+    }
+}
+thunk!(t_98e270, e_98e270, "ret");
+
+extern "C" fn e_806720(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_806720);
+        let h = r.eax;
+        if h == 0 {
+            r.eax = 0;
+            return;
+        }
+        let ecx = rd(h as usize + 0xB0);
+        r.ecx = ecx;
+        if ecx == 0 {
+            r.eax = lo(h, 1);
+            return;
+        }
+        let g = rd(0x0252_8C14);
+        if g == 0 {
+            r.eax = 1;
+            return;
+        }
+        let o = rd(g as usize + 0x408);
+        if o == 0 {
+            r.eax = 1;
+            return;
+        }
+        let dl = rb(ecx as usize);
+        r.edx = lo(r.edx, dl as u32);
+        if dl != rb(o as usize + 0x1B0) {
+            r.eax = lo(o, 0);
+            return;
+        }
+        let res = (rb(ecx as usize + 0x67C) & 1) == 0;
+        r.eax = lo(o, res as u32);
+    }
+}
+thunk!(t_806720, e_806720, "ret");
+
+extern "C" fn e_926600(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_926600);
+        let p = r.ecx as usize;
+        if p == 0 {
+            r.eax = lo(r.eax, 0);
+            return;
+        }
+        r.eax = (rd(p + 0x4C) == 1 && rb(p + 0x3CC) == 1) as u32;
+    }
+}
+thunk!(t_926600, e_926600, "ret");
+
+// ecx = handle: the record pointer at [object + 0xb0] when the handle is live
+extern "C" fn e_804f20(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_804F20);
+        let h = r.ecx;
+        if h == 0 {
+            r.eax = 0;
+            return;
+        }
+        let e = rd((((h & 0xFFF) << 4) as usize) + 0x0214_9C64);
+        if e == 0 || rd(e as usize + 0x44) != h {
+            r.eax = 0;
+            return;
+        }
+        r.eax = rd(e as usize + 0xB0);
+    }
+}
+thunk!(t_804f20, e_804f20, "ret");
+
+extern "C" fn e_962f50(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_962F50);
+        let o = r.eax as usize;
+        if o == 0 {
+            r.eax = 0;
+            return;
+        }
+        let v = rd(o + 0x80);
+        r.ecx = v >> 4;
+        r.eax = ((v >> 4) & 1 != 0 || (v >> 5) & 1 == 0) as u32;
+    }
+}
+thunk!(t_962f50, e_962f50, "ret");
+
+extern "C" fn e_963540(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_963540);
+        if r.eax == 0 {
+            r.eax = 0;
+            return;
+        }
+        let h = rd(r.eax as usize + 0x44);
+        if h == 0 {
+            r.eax = 0;
+            return;
+        }
+        let ecx = rd((((h & 0xFFF) << 4) as usize) + 0x0214_9C64);
+        r.ecx = ecx;
+        if ecx == 0 || rd(ecx as usize + 0x44) != h {
+            r.eax = lo(h, 0);
+            return;
+        }
+        r.eax = (rd(ecx as usize + 0x4C) == 1 && rb(ecx as usize + 0x3CC) == 1) as u32;
+    }
+}
+thunk!(t_963540, e_963540, "ret");
+
+extern "C" fn e_98e250(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_98E250);
+        let p = rd(a as usize);
+        if p == 0 {
+            r.eax = 0;
+            return;
+        }
+        r.eax = (rd(p as usize + 0xC0) >> 10) & 1;
+    }
+}
+thunk!(t_98e250, e_98e250, "ret");
+
+// ecx = start, edx = target: walk the [+0x44] chain from ecx looking for edx
+extern "C" fn e_a73110(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_A73110);
+        let (ecx, edx) = (r.ecx, r.edx);
+        let mut eax = ecx;
+        if ecx == 0 {
+            r.eax = lo(eax, 0);
+            return;
+        }
+        loop {
+            if eax == edx {
+                r.eax = lo(eax, 1);
+                return;
+            }
+            eax = rd(eax as usize + 0x44);
+            if eax == ecx || eax == 0 {
+                r.eax = lo(eax, 0);
+                return;
+            }
+        }
+    }
+}
+thunk!(t_a73110, e_a73110, "ret");
+
+extern "C" fn e_960d60(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_960D60);
+        let h = r.eax;
+        if h == 0 {
+            r.eax = 0;
+            return;
+        }
+        let ecx = rd((((h & 0xFFF) << 4) as usize) + 0x0214_9C64);
+        r.ecx = ecx;
+        if ecx == 0 || rd(ecx as usize + 0x44) != h {
+            r.eax = 0;
+            return;
+        }
+        r.eax = if rd(ecx as usize + 0x4C) == 1 { ecx } else { 0 };
+    }
+}
+thunk!(t_960d60, e_960d60, "ret");
+
+// eax = handle, edx = out vec3: velocity of a live vehicle, else zeros
+extern "C" fn e_aa6a50(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_AA6A50);
+        let h = r.eax;
+        let fail = |r: &mut Pushad| {
+            wf(r.edx as usize, 0.0);
+            wf(r.edx as usize + 4, 0.0);
+            wf(r.edx as usize + 8, 0.0);
+        };
+        if h == 0 {
+            fail(r);
+            return;
+        }
+        let ecx = rd((((h & 0xFFF) << 4) as usize) + 0x0214_9C64);
+        r.ecx = ecx;
+        if ecx == 0 || rd(ecx as usize + 0x44) != h || rd(ecx as usize + 0x4C) != 5 {
+            fail(r);
+            return;
+        }
+        let mut s = St::of(r);
+        s.call(0x00AA_68E0, &[r.edx]);
+        s.out(r);
+        r.esi = s.esi;
+    }
+}
+thunk!(t_aa6a50, e_aa6a50, "ret");
+
+// --- timers --------------------------------------------------------------------------------------
+
+const NOW: usize = 0x00E8_43AC;
+
+// eax = ms, ecx = timer: [ecx] = now + ms, wrapped into the timer range
+extern "C" fn e_bdd100(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_BDD100);
+        let now = rd(NOW);
+        r.edx = now;
+        let mut v = r.eax.wrapping_add(now);
+        wd(r.ecx as usize, v);
+        if (r.eax as i32) >= 0 {
+            if (v as i32) > 0x6B49_D200 {
+                v = v.wrapping_add(0x94B6_2E00);
+                wd(r.ecx as usize, v);
+            }
+        } else if (v as i32) < 0 {
+            v = v.wrapping_add(0x6B49_D200);
+            wd(r.ecx as usize, v);
+        }
+        r.eax = v;
+    }
+}
+thunk!(t_bdd100, e_bdd100, "ret");
+
+extern "C" fn e_bdd230(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_BDD230);
+        let mut eax = rd(r.eax as usize);
+        if (eax as i32) < 0 {
+            r.eax = lo(eax, 0);
+            return;
+        }
+        let mut ecx = rd(NOW);
+        if (eax as i32) > (ecx as i32) {
+            eax = eax.wrapping_sub(ecx);
+            r.eax = lo(eax, ((eax as i32) >= 0x35A4_E900) as u32);
+        } else {
+            ecx = ecx.wrapping_sub(eax);
+            r.eax = lo(eax, ((ecx as i32) < 0x35A4_E900) as u32);
+        }
+        r.ecx = ecx;
+    }
+}
+thunk!(t_bdd230, e_bdd230, "ret");
+
+extern "C" fn e_bdd260(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_BDD260);
+        let mut eax = rd(r.eax as usize);
+        if (eax as i32) < 0 {
+            r.eax = 0x6B49_D200;
+            return;
+        }
+        let edx = rd(NOW);
+        r.edx = edx;
+        if (eax as i32) > (edx as i32) {
+            eax = eax.wrapping_sub(edx);
+            if (eax as i32) > 0x35A4_E900 {
+                eax = eax.wrapping_add(0x94B6_2E00);
+            }
+            r.eax = eax;
+            return;
+        }
+        let ecx = edx.wrapping_sub(eax);
+        r.ecx = ecx;
+        if (ecx as i32) > 0x35A4_E900 {
+            r.eax = eax.wrapping_sub(edx).wrapping_add(0x6B49_D200);
+        } else {
+            r.eax = ecx.wrapping_neg();
+        }
+    }
+}
+thunk!(t_bdd260, e_bdd260, "ret");
+
+// --- cutscene state predicates -------------------------------------------------------------------
+
+extern "C" fn e_6c6d20(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_6C6D20);
+        let on = (rb(0x0252_7D14) != 0 && rb(0x0252_7CF7) != 0) || rb(0x0252_7D15) != 0;
+        r.eax = on as u32;
+    }
+}
+thunk!(t_6c6d20, e_6c6d20, "ret");
+
+extern "C" fn e_6c6d90(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_6C6D90);
+        if rb(0x0252_7D14) != 0 {
+            let o = rd(0x0252_7D10) as usize;
+            r.eax = o as u32;
+            if rb(o + 0xAFF) == 0 {
+                r.eax = 1;
+                return;
+            }
+        }
+        r.eax = 0;
+    }
+}
+thunk!(t_6c6d90, e_6c6d90, "ret");
+
+// edi = object: is it one of the cutscene's characters?
+extern "C" fn e_6c6e80(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_6C6E80);
+        if rb(0x0252_7D14) == 0 {
+            r.eax = lo(r.eax, 0);
+            return;
+        }
+        if rd(r.edi as usize + 0xCC) & 0x40_0000 != 0 {
+            r.eax = lo(r.eax, 1);
+            return;
+        }
+        let mut s = St::of(r);
+        let mut eax = rd(0x0252_7D10);
+        s.eax = eax;
+        let mut esi = 0u32;
+        if (rd(eax as usize + 0xAD0) as i32) > 0 {
+            loop {
+                let arr = rd(eax as usize + 0xAC8);
+                let ecx = rd(arr as usize + esi as usize * 4);
+                let vt = rd(ecx as usize);
+                let f = rd(vt as usize + 0x34);
+                s.eax = f;
+                s.ecx = ecx;
+                s.edx = vt;
+                s.esi = esi;
+                s.calli(f, &[]);
+                if s.edi == s.eax {
+                    s.eax = lo(s.eax, 1);
+                    s.out(r);
+                    return;
+                }
+                eax = rd(0x0252_7D10);
+                s.eax = eax;
+                esi += 1;
+                if (esi as i32) >= (rd(eax as usize + 0xAD0) as i32) {
+                    break;
+                }
+            }
+        }
+        s.eax = lo(s.eax, 0);
+        s.out(r);
+    }
+}
+thunk!(t_6c6e80, e_6c6e80, "ret");
+
+// --- name searches (case-insensitive compare is 0xc99030) ----------------------------------------
+
+const STRCMP: usize = 0x00C9_9030;
+
+// cutscene_find(name): the 0x14-byte entry whose first string matches
+extern "C" fn e_6c39d0(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_6C39D0);
+        let name = rd(a as usize);
+        let mut s = St::of(r);
+        let n = rd(0x0145_A4AC) as i32;
+        let mut i = 0u32;
+        if n > 0 {
+            let mut off = 0u32;
+            loop {
+                let base = rd(0x0145_A4A4);
+                let e = rd((off.wrapping_add(base)) as usize);
+                s.eax = base;
+                s.ecx = e;
+                s.ebx = name;
+                s.esi = i;
+                s.edi = off;
+                s.call(STRCMP, &[e, name]);
+                if s.eax == 0 {
+                    let base = rd(0x0145_A4A4);
+                    let edx = i.wrapping_add(i.wrapping_mul(4));
+                    r.eax = base.wrapping_add(edx.wrapping_mul(4));
+                    r.ecx = s.ecx;
+                    r.edx = edx;
+                    r.ebp = s.ebp;
+                    return;
+                }
+                i += 1;
+                off = off.wrapping_add(0x14);
+                if (i as i32) >= (rd(0x0145_A4AC) as i32) {
+                    break;
+                }
+            }
+        }
+        r.eax = 0;
+        r.ecx = s.ecx;
+        r.edx = s.edx;
+        r.ebp = s.ebp;
+    }
+}
+thunk!(t_6c39d0, e_6c39d0, "ret");
+
+// weather_find_index(name)
+extern "C" fn e_4dee30(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_4DEE30);
+        let name = rd(a as usize);
+        let mut s = St::of(r);
+        let n = rd(0x0252_6DCC) as i32;
+        let mut i = 0u32;
+        if n > 0 {
+            let mut off = 0u32;
+            loop {
+                let base = rd(0x0252_6DD0);
+                let e = rd((off.wrapping_add(base)) as usize);
+                s.eax = base;
+                s.ecx = e;
+                s.ebx = name;
+                s.esi = i;
+                s.edi = off;
+                s.call(STRCMP, &[name, e]);
+                if s.eax == 0 {
+                    r.eax = i;
+                    r.ecx = s.ecx;
+                    r.edx = s.edx;
+                    r.ebp = s.ebp;
+                    return;
+                }
+                i += 1;
+                off = off.wrapping_add(0xD8);
+                if (i as i32) >= (rd(0x0252_6DCC) as i32) {
+                    break;
+                }
+            }
+        }
+        r.eax = 0xFFFF_FFFF;
+        r.ecx = s.ecx;
+        r.edx = s.edx;
+        r.ebp = s.ebp;
+    }
+}
+thunk!(t_4dee30, e_4dee30, "ret");
+
+// weapon_info_find_by_name(name): 0x498-byte records
+extern "C" fn e_b716e0(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_B716E0);
+        let name = rd(a as usize);
+        if name == 0 {
+            r.eax = 0;
+            return;
+        }
+        let mut s = St::of(r);
+        let n = rd(0x022D_7BD0) as i32;
+        let mut i = 0u32;
+        let mut edi = rd(0x022D_7BCC);
+        if n > 0 {
+            loop {
+                let e = rd(edi as usize);
+                s.eax = e;
+                s.ebx = name;
+                s.esi = i;
+                s.edi = edi;
+                s.call(STRCMP, &[e, name]);
+                if s.eax == 0 {
+                    r.eax = edi;
+                    r.ecx = s.ecx;
+                    r.edx = s.edx;
+                    r.ebp = s.ebp;
+                    return;
+                }
+                i += 1;
+                edi = edi.wrapping_add(0x498);
+                if (i as i32) >= (rd(0x022D_7BD0) as i32) {
+                    break;
+                }
+            }
+        }
+        r.eax = 0;
+        r.ecx = s.ecx;
+        r.edx = s.edx;
+        r.ebp = s.ebp;
+    }
+}
+thunk!(t_b716e0, e_b716e0, "ret");
+
+// edi = item, a0 = name: the array element (stride / name offset differ) whose name matches, else 0
+unsafe fn find_in_item(r: &mut Pushad, a: *const u32, arr_off: usize, cnt_off: usize, stride: u32, name_off: u32) {
+    unsafe {
+        let item = r.edi;
+        if item == 0 {
+            r.eax = 0;
+            return;
+        }
+        let name = rd(a as usize);
+        let mut s = St::of(r);
+        s.ebp = name;
+        let mut ebx = rd(item as usize + arr_off);
+        let mut i = 0u32;
+        if (rd(item as usize + cnt_off) as i32) > 0 {
+            loop {
+                let e = rd(ebx.wrapping_add(name_off) as usize);
+                s.eax = e;
+                s.ebx = ebx;
+                s.esi = i;
+                s.call(STRCMP, &[e, name]);
+                if s.eax == 0 {
+                    break;
+                }
+                i += 1;
+                ebx = ebx.wrapping_add(stride);
+                if (i as i32) >= (rd(item as usize + cnt_off) as i32) {
+                    break;
+                }
+            }
+        }
+        let diff = i.wrapping_sub(rd(item as usize + cnt_off));
+        r.eax = if diff != 0 { ebx } else { 0 };
+        r.ecx = s.ecx;
+        r.edx = s.edx;
+    }
+}
+
+extern "C" fn e_7c1b80(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_7C1B80);
+        find_in_item(r, a, 0x20, 0x24, 0x28, 8);
+    }
+}
+thunk!(t_7c1b80, e_7c1b80, "ret");
+
+extern "C" fn e_7c1c00(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_7C1C00);
+        find_in_item(r, a, 0x28, 0x2C, 0x70, 0xC);
+    }
+}
+thunk!(t_7c1c00, e_7c1c00, "ret");
+
+// eax = list head holder, esi = info: the first weapon whose [+0xc4] record has [+8] == esi
+extern "C" fn e_55a710(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_55A710);
+        let edx = rd(r.eax as usize);
+        r.edx = edx;
+        let mut eax = edx;
+        if eax == 0 {
+            r.eax = 0;
+            return;
+        }
+        loop {
+            let ecx = rd(eax as usize + 0xC4);
+            r.ecx = ecx;
+            if ecx != 0 && rd(ecx as usize + 8) == r.esi {
+                r.eax = eax;
+                return;
+            }
+            eax = rd(eax as usize + 0xB4);
+            if eax == edx || eax == 0 {
+                r.eax = 0;
+                return;
+            }
+        }
+    }
+}
+thunk!(t_55a710, e_55a710, "ret");
+
+// xml_find_child: eax = node, edi = name; the first child whose name matches
+extern "C" fn e_bfbee0(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_BFBEE0);
+        if r.eax == 0 {
+            r.eax = 0;
+            return;
+        }
+        let mut esi = rd(r.eax as usize + 8);
+        if esi == 0 {
+            r.eax = 0;
+            return;
+        }
+        let mut s = St::of(r);
+        loop {
+            let e = rd(esi as usize);
+            s.eax = e;
+            s.esi = esi;
+            s.call(STRCMP, &[e, r.edi]);
+            if s.eax == 0 {
+                s.eax = esi;
+                break;
+            }
+            esi = rd(esi as usize + 4);
+            if esi == 0 {
+                s.eax = 0;
+                break;
+            }
+        }
+        r.eax = s.eax;
+        r.ecx = s.ecx;
+        r.edx = s.edx;
+        r.ebx = s.ebx;
+        r.ebp = s.ebp;
+    }
+}
+thunk!(t_bfbee0, e_bfbee0, "ret");
+
+// customization_table_find_index(ecx = table, key*): index of the 0x34-byte entry whose [+4] == [key], else -1
+extern "C" fn e_6de7e0(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_6DE7E0);
+        let t = r.ecx as usize;
+        let n = rd(t * 4 + 0x0145_A4D0);
+        let base = rd(t * 4 + 0x0145_A4E4);
+        r.edx = n;
+        let mut eax = 0u32;
+        if (n as i32) > 0 {
+            let key = rd(rd(a as usize) as usize);
+            let mut p = base.wrapping_add(4);
+            r.ecx = p;
+            loop {
+                if rd(p as usize) == key {
+                    r.eax = eax;
+                    r.ecx = p;
+                    return;
+                }
+                eax += 1;
+                p = p.wrapping_add(0x34);
+                r.ecx = p;
+                if (eax as i32) >= (n as i32) {
+                    break;
+                }
+            }
+        }
+        r.eax = 0xFFFF_FFFF;
+    }
+}
+thunk!(t_6de7e0, e_6de7e0, "ret");
+
+// --- vint input / datagroup ----------------------------------------------------------------------
+
+extern "C" fn e_b93b00(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_B93B00);
+        let esi = r.esi;
+        wd(esi as usize + 0x18, 0);
+        wd(esi as usize + 0xC, 0);
+        let mut s = St::of(r);
+        s.call(0x00BD_C9B0, &[]);
+        wd(esi as usize + 8, s.eax);
+        let n = rd(0x0252_A208).wrapping_add(1);
+        wd(0x0252_A208, n);
+        let ecx = ((esi.wrapping_sub(0x031B_ACF0) as i32) >> 5) as u32;
+        let eax = n << 16;
+        let ecx = ecx.wrapping_add(eax);
+        wd(esi as usize + 0x14, ecx);
+        wb(esi as usize + 0x1C, 0);
+        r.eax = eax;
+        r.ecx = ecx;
+        r.edx = s.edx;
+        r.ebx = s.ebx;
+        r.ebp = s.ebp;
+        r.edi = s.edi;
+    }
+}
+thunk!(t_b93b00, e_b93b00, "ret");
+
+// string_crc32_lower(ecx = string)
+extern "C" fn e_bdc9b0(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_BDC9B0);
+        let p = r.ecx;
+        if p == 0 {
+            r.eax = 0;
+            return;
+        }
+        let mut crc = 0u32;
+        let mut s = St::of(r);
+        let mut c = rb(p as usize);
+        let mut edi = p.wrapping_add(1);
+        if c != 0 {
+            loop {
+                s.eax = c as u32;
+                s.esi = crc;
+                s.edi = edi;
+                s.call(0x00C9_CD7D, &[c as u32]);
+                let idx = (s.eax ^ crc) & 0xFF;
+                crc = (crc >> 8) ^ rd(0x00E8_43B8 + idx as usize * 4);
+                c = rb(edi as usize);
+                edi = edi.wrapping_add(1);
+                if c == 0 {
+                    break;
+                }
+            }
+        }
+        r.eax = crc;
+        r.ecx = s.ecx;
+        r.edx = s.edx;
+        r.ebx = s.ebx;
+        r.ebp = s.ebp;
+    }
+}
+thunk!(t_bdc9b0, e_bdc9b0, "ret");
+
+// vint_input_unsubscribe_now(edi = node)
+extern "C" fn e_b99620(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_B99620);
+        let edi = r.edi;
+        let mut s = St::of(r);
+        s.ebx = 0;
+        s.esi = edi.wrapping_add(8);
+        s.call(0x00B9_3590, &[0]);
+        let (mut ecx, mut edx) = (s.ecx, s.edx);
+        let mut eax: u32;
+        wd(edi as usize + 0x20, 0);
+        let mut via_l1 = true;
+        if rd(0x0252_A234) == edi {
+            eax = rd(edi as usize);
+            if eax == edi {
+                wd(0x0252_A234, 0);
+                via_l1 = false;
+            } else {
+                wd(0x0252_A234, eax);
+            }
+        }
+        if via_l1 {
+            eax = rd(edi as usize + 4);
+            ecx = rd(edi as usize);
+            wd(eax as usize, ecx);
+            edx = rd(edi as usize);
+            eax = rd(edi as usize + 4);
+            wd(edx as usize + 4, eax);
+        }
+        eax = rd(0x0252_A230);
+        wd(edi as usize + 4, 0);
+        wd(edi as usize, 0);
+        if eax == 0 {
+            wd(edi as usize, edi);
+            wd(edi as usize + 4, edi);
+            wd(0x0252_A230, edi);
+        } else {
+            ecx = rd(eax as usize + 4);
+            wd(edi as usize + 4, ecx);
+            wd(edi as usize, eax);
+            edx = rd(eax as usize + 4);
+            wd(edx as usize, edi);
+            wd(eax as usize + 4, edi);
+        }
+        r.eax = eax;
+        r.ecx = ecx;
+        r.edx = edx;
+        r.ebp = s.ebp;
+    }
+}
+thunk!(t_b99620, e_b99620, "ret");
+
+// --- gfx command buffer --------------------------------------------------------------------------
+
+const GFX_PTR: usize = 0x033D_62F8;
+
+extern "C" fn e_d21450(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_D21450);
+        if r.ecx == rd(0x0252_A30C) {
+            return;
+        }
+        let p = rd(GFX_PTR);
+        wd(p as usize, 5);
+        wd(p as usize + 4, r.ecx);
+        wd(GFX_PTR, p.wrapping_add(8));
+        wd(0x0252_A30C, r.ecx);
+        r.eax = p;
+    }
+}
+thunk!(t_d21450, e_d21450, "ret");
+
+// set_*_constants(ecx = count, edx = register, a0 = data): record [kind, register, count, data...]
+unsafe fn gfx_consts(r: &mut Pushad, a: *const u32, kind: u32) {
+    unsafe {
+        let p = rd(GFX_PTR);
+        wd(p as usize + 8, r.ecx);
+        let n = r.ecx << 4;
+        let src = rd(a as usize);
+        wd(p as usize, kind);
+        wd(p as usize + 4, r.edx);
+        let mut s = St::of(r);
+        s.eax = p.wrapping_add(0xC);
+        s.ecx = src;
+        s.esi = n;
+        s.call(0x00CA_0850, &[p.wrapping_add(0xC), src, n]);
+        let edx = rd(GFX_PTR);
+        let eax = edx.wrapping_add(n).wrapping_add(0xC);
+        wd(GFX_PTR, eax);
+        r.eax = eax;
+        r.ecx = s.ecx;
+        r.edx = edx;
+        r.ebx = s.ebx;
+        r.ebp = s.ebp;
+        r.edi = s.edi;
+    }
+}
+
+extern "C" fn e_d21520(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_D21520);
+        gfx_consts(r, a, 7);
+    }
+}
+thunk!(t_d21520, e_d21520, "ret");
+
+extern "C" fn e_d21560(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_D21560);
+        if (r.edx as i32) < 0 {
+            return;
+        }
+        gfx_consts(r, a, 7);
+    }
+}
+thunk!(t_d21560, e_d21560, "ret");
+
+extern "C" fn e_d215e0(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_D215E0);
+        gfx_consts(r, a, 6);
+    }
+}
+thunk!(t_d215e0, e_d215e0, "ret");
+
+// gfx_prim_vertex_count(ecx = primitive type, eax = primitive count)
+extern "C" fn e_cf5900(r: &mut Pushad, _a: *const u32) {
+    {
+        count(IDX_CF5900);
+        let t = r.ecx.wrapping_sub(1);
+        r.ecx = t;
+        r.eax = match t {
+            0 => r.eax,
+            1 => r.eax.wrapping_add(r.eax),
+            2 | 5 => r.eax.wrapping_add(1),
+            3 => r.eax.wrapping_add(r.eax.wrapping_mul(2)),
+            4 => r.eax.wrapping_add(2),
+            _ => 0xFFFF_FFFF,
+        };
+    }
+}
+thunk!(t_cf5900, e_cf5900, "ret");
+
+// gfx_device_release: drop one reference of the owning thread's lock
+extern "C" fn e_cfbbc0(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_CFBBC0);
+        let (ret, a0, a1) = (rd(a as usize - 4), rd(a as usize), rd(a as usize + 4));
+        let mut s = St::of(r);
+        // the import takes no argument: the stack above its return address is this function's own frame
+        s.calli(rd(0x00DB_8080), &[ret, a0, a1]);
+        if s.eax == rd(0x0252_A370) {
+            s.out(r);
+            return;
+        }
+        let v = rd(0x0252_A368).wrapping_sub(1);
+        wd(0x0252_A368, v);
+        s.eax = v;
+        if v != 0 {
+            s.out(r);
+            return;
+        }
+        wd(0x0252_A374, 0);
+        s.calli(rd(0x00DB_80D0), &[0x033D_62D0, ret, a0]);
+        s.out(r);
+    }
+}
+thunk!(t_cfbbc0, e_cfbbc0, "ret");
+
+// =================================================================================================
+// Batch 3
+// =================================================================================================
+
+// --- Clear1nTracksFilter forwarders --------------------------------------------------------------
+
+// vf1_atc(a0..a5): skip entities of kind 9 / 0xB, else forward to the sub-filter's slot 1
+extern "C" fn e_ba9c70(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_BA9C70);
+        let g = |k: usize| rd(a as usize + k * 4);
+        let (a0, a1, a2, a3, a4, a5) = (g(0), g(1), g(2), g(3), g(4), g(5));
+        r.edx = a3;
+        let t = rd(rd(a3 as usize) as usize + 0xC);
+        if t == 0xB || t == 9 {
+            wb(a0 as usize, 0);
+            r.eax = a0;
+            return;
+        }
+        let obj = rd(r.ecx as usize + 0x24).wrapping_add(0xC);
+        let vt = rd(obj as usize);
+        let f = rd(vt as usize + 4);
+        let mut s = St::of(r);
+        s.eax = f;
+        s.ecx = obj;
+        s.edx = a1;
+        s.esi = a0;
+        s.calli(f, &[a0, a1, a2, a3, a4, a5]);
+        s.eax = a0;
+        s.out(r);
+    }
+}
+thunk!(t_ba9c70, e_ba9c70, "ret 0x18");
+
+// vf3_at8(a0..a7): skip when either of a2 / a3 is of kind 9 / 0xB, else forward to the sub-filter's slot 0
+extern "C" fn e_ba9cc0(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_BA9CC0);
+        let g = |k: usize| rd(a as usize + k * 4);
+        let (a0, a1, a2, a3) = (g(0), g(1), g(2), g(3));
+        let t = rd(rd(a2 as usize) as usize + 0xC);
+        if t == 0xB || t == 9 {
+            wb(a0 as usize, 0);
+            r.eax = a0;
+            return;
+        }
+        r.edx = a3;
+        let t = rd(rd(a3 as usize) as usize + 0xC);
+        if t == 0xB || t == 9 {
+            wb(a0 as usize, 0);
+            r.eax = a0;
+            return;
+        }
+        let edi0 = r.edi;
+        let obj = rd(r.ecx as usize + 0x24).wrapping_add(0xC);
+        let vt = rd(obj as usize);
+        let f = rd(vt as usize);
+        let mut s = St::of(r);
+        s.eax = f;
+        s.ecx = obj;
+        s.edx = a1;
+        s.esi = a0;
+        s.edi = g(4);
+        s.calli(f, &[a0, a1, a2, a3, g(4), g(5), g(6), g(7)]);
+        s.eax = a0;
+        s.out(r);
+        r.edi = edi0;
+    }
+}
+thunk!(t_ba9cc0, e_ba9cc0, "ret 0x20");
+
+// NearestHitCollector::vf0(a0, hit*): keep the nearest hit
+extern "C" fn e_bc4550(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_BC4550);
+        let this = r.ecx as usize;
+        let hit = rd(a as usize + 4) as usize;
+        r.edx = hit as u32;
+        let new = rf(hit + 0x10);
+        let cur = rf(this + 4);
+        if !(cur > new) {
+            return;
+        }
+        wf(this + 4, new);
+        let eax = rd(this + 0xC) as usize;
+        r.eax = eax as u32;
+        if (hit | eax) & 0xF != 0 {
+            // movaps on a misaligned address faults
+            std::ptr::read_volatile(1 as *const u8);
+        }
+        let v = std::ptr::read(hit as *const [u32; 4]);
+        // the original leaves the loaded vector in XMM0 (saved 128 bytes below the register block)
+        std::ptr::write((r as *mut Pushad as *mut u8).sub(128) as *mut [u32; 4], v);
+        std::ptr::write(eax as *mut [u32; 4], v);
+        wf(eax + 0x10, rf(hit + 0x10));
+        let eax = rd(this + 0xC) as usize;
+        let edx = rd(hit + 0x14);
+        wd(eax + 0x14, edx);
+        let eax = rd(this + 0xC) as usize;
+        let edx = rd(eax + 0x40);
+        wd(eax + edx as usize * 4 + 0x20, 0xFFFF_FFFF);
+        wb(this + 8, 1);
+        r.eax = eax as u32;
+        r.edx = edx;
+    }
+}
+thunk!(t_bc4550, e_bc4550, "ret 8");
+
+extern "C" fn e_b8dc40(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_B8DC40);
+        let this = r.ecx;
+        let mut eax: u32;
+        let mut via_l1 = true;
+        if rd(0x0252_A1BC) == this {
+            eax = rd(this as usize + 0x20);
+            if eax == this {
+                wd(0x0252_A1BC, 0);
+                via_l1 = false;
+            } else {
+                wd(0x0252_A1BC, eax);
+            }
+        }
+        if via_l1 {
+            let p = rd(this as usize + 0x24);
+            let n = rd(this as usize + 0x20);
+            wd(p as usize + 0x20, n);
+            let t = rd(this as usize + 0x24);
+            let q = rd(this as usize + 0x20);
+            wd(q as usize + 0x24, t);
+        }
+        let mut edx = 0u32;
+        eax = rd(0x0252_A1C0);
+        wd(this as usize + 0x24, 0);
+        wd(this as usize + 0x20, 0);
+        if eax == 0 {
+            wd(this as usize + 0x20, this);
+            wd(this as usize + 0x24, this);
+            wd(0x0252_A1C0, this);
+        } else {
+            edx = rd(eax as usize + 0x24);
+            wd(this as usize + 0x24, edx);
+            wd(this as usize + 0x20, eax);
+            edx = rd(eax as usize + 0x24);
+            wd(edx as usize + 0x20, this);
+            wd(eax as usize + 0x24, this);
+        }
+        r.eax = eax;
+        r.edx = edx;
+    }
+}
+thunk!(t_b8dc40, e_b8dc40, "ret");
+
+// --- calls with local out-parameters / search helpers --------------------------------------------
+
+extern "C" fn e_9b9030(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_9B9030);
+        let edi = rd(a as usize);
+        let esi = rd(edi as usize + 0x44);
+        if esi == 0 {
+            r.eax = 0;
+            return;
+        }
+        let mut s = St::of(r);
+        s.esi = esi;
+        s.edi = edi;
+        s.call(0x00B0_7A30, &[]);
+        let ok = s.eax != 0 && rd(s.eax as usize + 4) == 3 && rd(edi as usize + 0xD78) == 0;
+        r.eax = ok as u32;
+        r.ecx = s.ecx;
+        r.edx = s.edx;
+        r.ebx = s.ebx;
+        r.ebp = s.ebp;
+    }
+}
+thunk!(t_9b9030, e_9b9030, "ret");
+
+// file_exists(esi = path)
+extern "C" fn e_a7d750(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_A7D750);
+        let ecx0 = r.ecx;
+        let mut s = St::of(r);
+        s.ecx = r.esi;
+        s.call(0x00C0_AD80, &[]);
+        let al = (s.eax != 0) as u32;
+        s.eax = lo(s.eax, al);
+        if al == 0 && rb(0x0252_72DC) == 0 {
+            let mut loc: u32 = 0;
+            let p = &mut loc as *mut u32 as u32;
+            s.eax = p;
+            s.ecx = r.esi;
+            s.call(0x00C1_DA80, &[0, 0, p]);
+            let l = std::ptr::read_volatile(&loc);
+            if l == 0 {
+                s.eax = lo(s.eax, 0);
+            }
+            s.out(r);
+            r.ecx = l; // `pop ecx` pops the slot the out-parameter lives in
+            return;
+        }
+        s.out(r);
+        r.ecx = ecx0;
+    }
+}
+thunk!(t_a7d750, e_a7d750, "ret");
+
+// object_template_find(ecx = name)
+extern "C" fn e_931060(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_931060);
+        let ecx0 = r.ecx;
+        let mut loc: u32 = ecx0; // the pushed ECX is the out-parameter's slot
+        let p = &mut loc as *mut u32 as u32;
+        let mut s = St::of(r);
+        s.eax = 0;
+        s.call(0x00BD_CB30, &[p]);
+        let n = rd(0x0215_D788);
+        let mut eax = 0x02BC_5B00u32;
+        let mut found = 0u32;
+        if (n as i32) > 0 {
+            let key = std::ptr::read_volatile(&loc);
+            let mut i = 0u32;
+            loop {
+                if rd(eax as usize + 4) == key {
+                    found = eax;
+                    break;
+                }
+                i += 1;
+                eax = eax.wrapping_add(0x90);
+                if (i as i32) >= (n as i32) {
+                    break;
+                }
+            }
+        }
+        r.eax = found;
+        r.ecx = std::ptr::read_volatile(&loc);
+        r.edx = n;
+        r.ebx = s.ebx;
+        r.ebp = s.ebp;
+        r.edi = s.edi;
+    }
+}
+thunk!(t_931060, e_931060, "ret");
+
+// lightset_find_by_name(edi = name)
+extern "C" fn e_4c8b30(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_4C8B30);
+        let ecx0 = r.ecx;
+        let mut loc: u32 = ecx0;
+        let p = &mut loc as *mut u32 as u32;
+        let mut s = St::of(r);
+        s.eax = 0;
+        s.ecx = r.edi;
+        s.call(0x00BD_CB30, &[p]);
+        let n = rd(0x0252_6D44);
+        let mut eax = 0u32;
+        let mut ecx = 0x0265_2198u32;
+        if (n as i32) > 0 {
+            let key = std::ptr::read_volatile(&loc);
+            loop {
+                if key == rd(ecx as usize) {
+                    r.eax = (eax << 4).wrapping_add(0x0265_2198);
+                    r.ecx = key;
+                    r.edx = n;
+                    r.ebx = s.ebx;
+                    r.ebp = s.ebp;
+                    r.edi = s.edi;
+                    return;
+                }
+                eax += 1;
+                ecx = ecx.wrapping_add(0x10);
+                if (eax as i32) >= (n as i32) {
+                    break;
+                }
+            }
+        }
+        let _ = ecx;
+        s.eax = eax;
+        s.edx = 0;
+        s.ecx = r.edi;
+        s.call(0x004C_8B80, &[]);
+        s.out(r);
+    }
+}
+thunk!(t_4c8b30, e_4c8b30, "ret");
+
+// path_strip_extension(edi = path, a0 = out, a1 = out size)
+extern "C" fn e_bff8e0(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_BFF8E0);
+        let (dst, size) = (rd(a as usize), rd(a as usize + 4));
+        let src = r.edi;
+        let mut s = St::of(r);
+        s.ebx = size;
+        s.ebp = dst;
+        s.call(0x00C9_A9E0, &[src, 0x2E]);
+        if s.eax == 0 {
+            s.call(0x00C9_90F0, &[dst, src, size]);
+            wb((size as usize).wrapping_add(dst as usize).wrapping_sub(1), 0);
+        } else {
+            let mut n = s.eax.wrapping_sub(src);
+            let lim = size.wrapping_sub(1);
+            if n > lim {
+                n = lim;
+            }
+            s.esi = n;
+            s.eax = lim;
+            s.call(0x00C9_90F0, &[dst, src, n]);
+            wb((n as usize).wrapping_add(dst as usize), 0);
+        }
+        r.eax = s.eax;
+        r.ecx = s.ecx;
+        r.edx = s.edx;
+    }
+}
+thunk!(t_bff8e0, e_bff8e0, "ret");
+
+// vehicle_info_parse_watercraft_defaults(eax = xml node)
+extern "C" fn e_ae6510(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_AE6510);
+        if r.eax == 0 {
+            r.eax = lo(r.eax, 0);
+            return;
+        }
+        let mut esi = rd(r.eax as usize + 8);
+        if esi == 0 {
+            r.eax = lo(r.eax, 0);
+            return;
+        }
+        let mut s = St::of(r);
+        loop {
+            let e = rd(esi as usize);
+            s.eax = e;
+            s.esi = esi;
+            s.call(STRCMP, &[e, 0x00E4_6AD4]);
+            if s.eax == 0 {
+                break;
+            }
+            esi = rd(esi as usize + 4);
+            if esi == 0 {
+                s.eax = lo(s.eax, 0);
+                s.out(r);
+                return;
+            }
+        }
+        s.eax = esi;
+        s.call(0x00AE_7AC0, &[0x0312_DFA0, 1]);
+        if s.eax & 0xFF == 0 {
+            s.eax = lo(s.eax, 0);
+        } else {
+            wb(0x0312_DFA0, rb(0x0312_DFA0) & 0xFE);
+            s.eax = lo(s.eax, 1);
+        }
+        s.out(r);
+    }
+}
+thunk!(t_ae6510, e_ae6510, "ret");
+
+// input_default_key_bindings: copy the 87 default key bindings, then run a callback over the factory list
+extern "C" fn e_c12090(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_C12090);
+        let mut src = 0x00E8_29A0usize;
+        let mut dst = 0x0234_E778usize;
+        let mut v = rd(src);
+        wd(dst, v);
+        src += 4;
+        dst += 8;
+        while src < 0x00E8_2AFC {
+            v = rd(src);
+            wd(dst, v);
+            src += 4;
+            dst += 8;
+        }
+        let mut s = St::of(r);
+        s.eax = src as u32;
+        s.edx = v;
+        s.ecx = 0x00EB_E794;
+        s.call(0x00BA_45C0, &[0x00BA_2F60]);
+        s.out(r);
+    }
+}
+thunk!(t_c12090, e_c12090, "ret");
+
+extern "C" fn e_49ee60(_r: &mut Pushad, a: *const u32) -> f32 {
+    unsafe {
+        count(IDX_49EE60);
+        let mut b = rd(a as usize);
+        if (b & 0x7F80_0000) == 0x7F80_0000 && (b & 0x007F_FFFF) != 0 {
+            b |= 0x0040_0000;
+        }
+        f32::from_bits(b & 0x7FFF_FFFF)
+    }
+}
+thunk!(t_49ee60, e_49ee60, "ret");
+
+
+// =================================================================================================
+// Batch 4
+// =================================================================================================
+
+/// `fld dword; fstp dword` keeps the bits but quiets a signalling NaN.
+#[inline(always)]
+fn qf(b: u32) -> u32 {
+    if (b & 0x7F80_0000) == 0x7F80_0000 && (b & 0x007F_FFFF) != 0 { b | 0x0040_0000 } else { b }
+}
+
+/// The call of vehicle_light_manager vf4 / vf9: `this->vf10(node, vec3, vec3, 0)` (callee pops 0x20).
+#[inline(always)]
+unsafe fn light_call(s: &mut St, this: u32, node: u32) {
+    unsafe {
+        let v = [qf(rd(0x0252_A6D0)), qf(rd(0x0252_A6D4)), qf(rd(0x0252_A6D8))];
+        let vt = rd(this as usize);
+        let f = rd(vt as usize + 0x28);
+        s.eax = vt;
+        s.edx = f;
+        s.ecx = this;
+        s.esi = node;
+        s.calli(f, &[node, v[0], v[1], v[2], v[0], v[1], v[2], 0]);
+    }
+}
+
+/// A binary x87 operation on two f64 values: with NaN operands the x87 returns the NaN with the larger
+/// significand (quieted), where SSE returns the first operand.
+#[inline(always)]
+fn x87(a: f64, b: f64, op: fn(f64, f64) -> f64) -> f64 {
+    const Q: u64 = 1 << 51;
+    const M: u64 = 0x000F_FFFF_FFFF_FFFF;
+    match (a.is_nan(), b.is_nan()) {
+        (false, false) => op(a, b),
+        (true, false) => f64::from_bits(a.to_bits() | Q),
+        (false, true) => f64::from_bits(b.to_bits() | Q),
+        (true, true) => {
+            let (ma, mb) = ((a.to_bits() & M) | Q, (b.to_bits() & M) | Q);
+            let pick = if ma > mb {
+                a
+            } else if mb > ma {
+                b
+            } else if a.to_bits() >> 63 == 0 {
+                a
+            } else {
+                b
+            };
+            f64::from_bits(pick.to_bits() | Q)
+        }
+    }
+}
+
+// vehicle_light_manager::vf4: for every node, this->vf10(node, defaults)
+extern "C" fn e_ad5090(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_AD5090);
+        let this = r.ecx;
+        if rd(this as usize + 0x10) == 0 {
+            return;
+        }
+        let mut n = rd(this as usize + 0xC);
+        if n == 0 {
+            return;
+        }
+        let mut s = St::of(r);
+        s.edi = this;
+        loop {
+            light_call(&mut s, this, n);
+            n = rd(n as usize + 0x5C);
+            if n == rd(this as usize + 0xC) || n == 0 {
+                break;
+            }
+        }
+        r.eax = s.eax;
+        r.ecx = s.ecx;
+        r.edx = s.edx;
+        r.ebx = s.ebx;
+        r.ebp = s.ebp;
+    }
+}
+thunk!(t_ad5090, e_ad5090, "ret");
+
+// vehicle_light_manager::vf9(group): like vf4, only for the nodes of that group
+extern "C" fn e_ad56f0(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_AD56F0);
+        let this = r.ecx;
+        let mut n = rd(this as usize + 0xC);
+        if n == 0 {
+            return;
+        }
+        let want = rd(a as usize);
+        let mut s = St::of(r);
+        s.edi = this;
+        s.ebx = want;
+        loop {
+            let mut eax = rd(n as usize + 0x30);
+            if (eax as i32) < 0 {
+                s.ecx = rb(0x00EB_CF27) as u32;
+                eax = (eax >> 24) & 0x7F;
+                s.ecx &= 0x7F;
+                if eax == s.ecx {
+                    eax = 0xFFFF_FFFF;
+                }
+            } else {
+                eax = 0xFFFF_FFFF;
+            }
+            s.eax = eax;
+            if eax == want {
+                light_call(&mut s, this, n);
+            }
+            n = rd(n as usize + 0x5C);
+            if n == rd(this as usize + 0xC) || n == 0 {
+                break;
+            }
+        }
+        r.eax = s.eax;
+        r.ecx = s.ecx;
+        r.edx = s.edx;
+        r.ebp = s.ebp;
+    }
+}
+thunk!(t_ad56f0, e_ad56f0, "ret 4");
+
+// tod_zone_hdr_params_blend(a0): three lerps of the time-of-day parameters into [edx] / [ecx] / [eax];
+// the original keeps each lerp in the argument slot
+extern "C" fn e_4b4ce0(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_4B4CE0);
+        r.edx = rd(a as usize);
+        let blocks: [(usize, usize, usize, usize, u32); 3] = [
+            (0x0261_2AB0, 0x0261_2AB4, 0x0261_2AB8, 0x0261_2AC0, r.edx),
+            (0x0261_2AC8, 0x0261_2ACC, 0x0261_2AD0, 0x0261_2AD8, r.ecx),
+            (0x0261_2AE0, 0x0261_2AE4, 0x0261_2AE8, 0x0261_2AF0, r.eax),
+        ];
+        for (pa, pb, pc, pk, dst) in blocks {
+            let (fa, fb, fc, fk) = (rf(pa) as f64, rf(pb) as f64, rf(pc) as f64, rf(pk) as f64);
+            let t = x87(x87(x87(fa, fb, |x, y| x - y), fc, |x, y| x * y), fb, |x, y| x + y) as f32;
+            wf(a as usize, t);
+            let cur = rf(dst as usize) as f64;
+            let v = x87(x87(x87(t as f64, cur, |x, y| x - y), fk, |x, y| x * y), cur, |x, y| x + y) as f32;
+            wf(dst as usize, v);
+        }
+    }
+}
+thunk!(t_4b4ce0, e_4b4ce0, "ret");
+
+// page_mempool::vf24(out size*, out flag*): hand out the next free run of the page list
+extern "C" fn e_c1d050(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_C1D050);
+        let this = r.ecx as usize;
+        let (a0, a1) = (rd(a as usize), rd(a as usize + 4));
+        let mut edx = rd(0x0347_B2F0);
+        r.edx = edx;
+        let limit = rd(this + 0x50);
+        if edx >= limit {
+            wd(0x0347_B2F0, 0);
+            r.eax = lo(r.eax, 0);
+            return;
+        }
+        let mut eax = rd(0x00EE_015C);
+        if eax == 0xFFFF_FFFF {
+            eax = rd(this + 0x54);
+            wd(0x00EE_015C, eax);
+        }
+        if eax == edx {
+            let e = rd(this + 0x4C).wrapping_mul(edx).wrapping_add(rd(this + 0x38));
+            let first = rd(e as usize);
+            wd(a0 as usize, first);
+            wb(a1 as usize, 0);
+            let next = rd(e as usize + 4);
+            edx = edx.wrapping_add(rd(a0 as usize));
+            wd(0x00EE_015C, next);
+            wd(0x0347_B2F0, edx);
+            r.eax = lo(next, 1);
+            r.ecx = a0;
+            r.edx = edx;
+            return;
+        }
+        r.ecx = a0;
+        let n;
+        if eax < edx {
+            n = limit.wrapping_sub(edx);
+        } else {
+            n = eax.wrapping_sub(edx);
+        }
+        wd(a0 as usize, n);
+        wb(a1 as usize, 1);
+        edx = edx.wrapping_add(rd(a0 as usize));
+        r.eax = lo(a1, 1);
+        wd(0x0347_B2F0, edx);
+        r.edx = edx;
+    }
+}
+thunk!(t_c1d050, e_c1d050, "ret 8");
+
+// --- human helpers -------------------------------------------------------------------------------
+
+// human_effective_leader(edi = human): the human, or the vehicle-linked leader when it qualifies
+extern "C" fn e_98e7c0(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_98E7C0);
+        let edi = r.edi;
+        if edi == 0 {
+            r.eax = 0;
+            return;
+        }
+        if rb(edi as usize + 0x3CC) == 2 && rb(edi as usize + 0x11C6) & 1 != 0 {
+            r.eax = edi;
+            return;
+        }
+        let h = rd(edi as usize + 0x2A4);
+        r.eax = edi;
+        if h == 0 {
+            return;
+        }
+        let ecx = ((h & 0xFFF) << 4) as u32;
+        r.ecx = ecx;
+        let esi = rd(ecx as usize + 0x0214_9C64);
+        if esi == 0 || rd(esi as usize + 0x44) != h || rd(esi as usize + 0x4C) != 1 {
+            return;
+        }
+        let ebx = rd(esi as usize + 0x80);
+        if ebx & 0xB != 0 {
+            return;
+        }
+        let mut s = St::of(r);
+        s.eax = h;
+        s.ecx = ecx;
+        s.ebx = ebx;
+        s.esi = esi;
+        s.call(0x0098_5630, &[esi]);
+        r.ecx = s.ecx;
+        r.edx = s.edx;
+        if s.eax & 0xFF != 0 || (ebx >> 4) & 1 != 0 {
+            return;
+        }
+        if rd(esi as usize + 0xC8) & 0x40_0000 != 0 {
+            r.eax = esi;
+        }
+    }
+}
+thunk!(t_98e7c0, e_98e7c0, "ret");
+
+// human_in_vehicle(esi = human, edi = expected vehicle or 0)
+extern "C" fn e_9b8c50(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_9B8C50);
+        let (esi, edi) = (r.esi, r.edi);
+        if esi == 0 {
+            r.eax = lo(r.eax, 0);
+            return;
+        }
+        let h = rd(esi as usize + 0x44);
+        if h == 0 {
+            r.eax = 0;
+            return;
+        }
+        let ecx = rd(0x00EB_CE9C);
+        r.ecx = ecx;
+        let mut eax = h;
+        let mut go = ecx == 0 || h != rd(ecx as usize + 0x44);
+        if !go {
+            eax = rd(0x00EB_CEA0);
+            go = eax == 7 || eax == 8;
+        }
+        if !go {
+            r.eax = lo(eax, 0);
+            return;
+        }
+        let mut s = St::of(r);
+        s.eax = esi;
+        s.call(0x009B_92E0, &[]);
+        if s.eax & 0xFF != 0 {
+            s.eax = lo(s.eax, 0);
+            s.out(r);
+            return;
+        }
+        s.ecx = rd(esi as usize + 0xD74);
+        s.call(0x00AE_28F0, &[]);
+        if edi == 0 {
+            s.eax = (s.eax != 0) as u32;
+        } else {
+            s.eax = lo(s.eax, (s.eax == edi) as u32);
+        }
+        s.out(r);
+    }
+}
+thunk!(t_9b8c50, e_9b8c50, "ret");
+
+// weapon_info_is_firearm(eax = info)
+extern "C" fn e_b72800(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_B72800);
+        if r.eax == 0 {
+            r.eax = 0;
+            return;
+        }
+        let t = rd(r.eax as usize + 0x34);
+        if t > 0x16 {
+            r.eax = lo(t, 0);
+            return;
+        }
+        r.eax = (rb(0x00B7_2828 + t as usize) == 0) as u32;
+    }
+}
+thunk!(t_b72800, e_b72800, "ret");
+
+// =================================================================================================
+// Batch 5
+// =================================================================================================
+
+// float_near_equal(a, b, eps): |a - b| < eps. The original keeps the difference in the first argument slot.
+extern "C" fn e_bf0e00(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_BF0E00);
+        let (fa, fb) = (rf(a as usize) as f64, rf(a as usize + 4) as f64);
+        let d = x87(fa, fb, |x, y| x - y) as f32;
+        wf(a as usize, d);
+        let eps = rf(a as usize + 8);
+        let ok = eps > d && eps > -d;
+        r.eax = lo(r.eax, ok as u32);
+    }
+}
+thunk!(t_bf0e00, e_bf0e00, "ret");
+
+// vec3_in_range_check(ecx = vec3): every component strictly between two double constants
+extern "C" fn e_bdda80(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_BDDA80);
+        let p = r.ecx as usize;
+        let hi = f64::from_bits(rd(0x00E5_BFC0) as u64 | (rd(0x00E5_BFC4) as u64) << 32);
+        let lo_ = f64::from_bits(rd(0x00E5_BFB8) as u64 | (rd(0x00E5_BFBC) as u64) << 32);
+        let inr = |v: f32| -> bool { let v = v as f64; v > hi && lo_ > v };
+        // the original's `pop ecx` pops its local slot, which holds the last component read
+        let mut slot = qf(rd(p));
+        let mut ok = inr(f32::from_bits(slot));
+        if ok {
+            slot = qf(rd(p + 4));
+            ok = inr(f32::from_bits(slot));
+            if ok {
+                slot = qf(rd(p + 8));
+                ok = inr(f32::from_bits(slot));
+            }
+        }
+        r.ecx = slot;
+        r.eax = lo(r.eax, ok as u32);
+    }
+}
+thunk!(t_bdda80, e_bdda80, "ret");
+
+// skybox_setup_for_chunks(list, count, a2, flag): lazily hash two names, then walk the chunks
+extern "C" fn e_4d6330(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_4D6330);
+        let g = |k: usize| rd(a as usize + k * 4);
+        let (list, cnt, a2, flag) = (g(0), g(1), g(2), g(3));
+        let mut s = St::of(r);
+        s.ebx = a2;
+        if rb(0x0349_056C) & 1 == 0 {
+            wd(0x0349_056C, rd(0x0349_056C) | 1);
+            s.ecx = 0x00DD_D58C;
+            s.call(0x00BD_C9B0, &[]);
+            wd(0x0349_0568, s.eax);
+        }
+        s.eax = 2;
+        if rb(0x0349_056C) & 2 == 0 {
+            wd(0x0349_056C, rd(0x0349_056C) | 2);
+            s.ecx = 0x00DD_D594;
+            s.call(0x00BD_C9B0, &[]);
+            wd(0x0349_0564, s.eax);
+        }
+        let mut i = 0u32;
+        if (cnt as i32) > 0 {
+            s.ebp = list.wrapping_sub(0x00F6_FBD8);
+            loop {
+                s.esi = i;
+                let eax = rd(s.ebp.wrapping_add(i.wrapping_mul(4)).wrapping_add(0x00F6_FBD8) as usize);
+                s.eax = eax;
+                if (rd(eax as usize + 0x11C) as i32) > 0 {
+                    let ecx = rd(i as usize * 4 + 0x00F6_FBD8);
+                    s.ecx = ecx;
+                    let edi = rd(ecx as usize + 0xF4);
+                    s.edi = edi;
+                    if a2 != 0 {
+                        s.call(0x004D_5BB0, &[eax, a2]);
+                    }
+                    if flag & 0xFF != 0 {
+                        s.eax = edi;
+                        s.call(0x004D_5840, &[]);
+                    }
+                }
+                i += 1;
+                if (i as i32) >= (cnt as i32) {
+                    break;
+                }
+            }
+        }
+        r.eax = s.eax;
+        r.edx = s.edx;
+    }
+}
+thunk!(t_4d6330, e_4d6330, "ret");
+
+// cutscene_local_skip_request
+extern "C" fn e_6c43f0(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_6C43F0);
+        let mut s = St::of(r);
+        s.call(0x007F_7AD0, &[]);
+        if s.eax & 0xFF == 0 {
+            s.call(0x006C_4470, &[]);
+        } else if rb(0x0252_7D1E) == 0
+            && ((rb(0x0252_7D14) != 0 && rb(0x0252_7CF7) != 0) || rb(0x0252_7D15) != 0)
+        {
+            let o = rd(0x0252_7D10);
+            s.eax = o;
+            s.ecx = lo(s.ecx, 1);
+            wb(0x0252_7D1E, 1);
+            if o != 0 && rb(o as usize + 0xB04) != 0 {
+                wb(0x0252_7D1F, 1);
+            }
+            s.edi = 0x00E0_C680;
+            s.esi = 0x00E0_C6E8;
+            s.call(0x007F_49E0, &[]);
+            let v = s.eax;
+            s.call(0x006B_E820, &[v]);
+            s.call(0x006B_EA60, &[]);
+        }
+        r.eax = s.eax;
+        r.edx = s.edx;
+    }
+}
+thunk!(t_6c43f0, e_6c43f0, "ret");
+
+// stat_award_check(edi = stat block): run each requirement's check, then flag the block as awarded
+extern "C" fn e_6b3b30(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_6B3B30);
+        let edi = r.edi;
+        // the cookie slot (`push ecx`, then [esp] = cookie ^ esp) is popped back into ECX at the end
+        let slot = rd(0x00E8_0B50) ^ (a as u32).wrapping_sub(8);
+        let mut s = St::of(r);
+        s.eax = slot;
+        if rb(0x0252_7B5A) == 0 && rb(edi as usize + 0x3C) == 0 {
+            s.ebx = 0;
+            let mut esi = edi.wrapping_add(0xC);
+            let mut skip = false;
+            if (rd(edi as usize + 8) as i32) > 0 {
+                loop {
+                    let ecx = rd(esi as usize);
+                    let t = rd(ecx as usize + 8);
+                    let f = rd(t.wrapping_add(t.wrapping_mul(2)) as usize * 8 + 0x027D_A824);
+                    s.eax = f;
+                    s.ecx = ecx;
+                    s.esi = esi;
+                    if f == 0 {
+                        skip = true;
+                        break;
+                    }
+                    s.calli(f, &[ecx, esi]);
+                    if s.eax & 0xFF == 0 {
+                        skip = true;
+                        break;
+                    }
+                    s.ebx = s.ebx.wrapping_add(1);
+                    esi = esi.wrapping_add(0xC);
+                    if (s.ebx as i32) >= (rd(edi as usize + 8) as i32) {
+                        break;
+                    }
+                }
+            }
+            if !skip && rb(edi as usize + 0x3C) == 0 && rb(0x0252_7B5A) == 0 && rb(0x00E8_DD23) != 0 {
+                wb(edi as usize + 0x3C, 1);
+            }
+        }
+        // the stack-cookie check
+        s.ecx = rd(0x00E8_0B50);
+        s.call(0x00C9_604F, &[]);
+        r.eax = s.eax;
+        r.ecx = slot;
+        r.edx = s.edx;
+    }
+}
+thunk!(t_6b3b30, e_6b3b30, "ret");
+
+// gfx_cmd_draw(ecx = primitive type, edx = count)
+extern "C" fn e_d21740(r: &mut Pushad, _a: *const u32) {
+    unsafe {
+        count(IDX_D21740);
+        let (ecx, edx) = (r.ecx, r.edx);
+        let mut eax = rd(GFX_PTR);
+        let mut s = St::of(r);
+        if ecx == 0x20 {
+            let mut c = 0u32;
+            if (edx as i32) > 0 {
+                loop {
+                    wd(eax as usize, 0xB);
+                    wd(eax as usize + 4, 6);
+                    wd(eax as usize + 8, c.wrapping_mul(4));
+                    wd(eax as usize + 12, 2);
+                    c = c.wrapping_add(1);
+                    eax = eax.wrapping_add(0x10);
+                    if (c as i32) >= (edx as i32) {
+                        break;
+                    }
+                }
+                eax = rd(GFX_PTR);
+            }
+            let e2 = edx << 4;
+            eax = eax.wrapping_add(e2);
+            wd(GFX_PTR, eax);
+            eax = eax.wrapping_sub(rd(0x033D_62FC));
+            s.eax = eax;
+            s.ecx = c;
+            s.edx = e2;
+            s.calli(rd(0x00DB_809C), &[0x033D_62F4, eax]);
+            let p = rd(GFX_PTR);
+            s.eax = p;
+            wd(0x033D_62FC, p);
+        } else {
+            wd(eax as usize, 0xB);
+            wd(eax as usize + 4, ecx);
+            wd(eax as usize + 8, 0);
+            wd(eax as usize + 12, edx);
+            eax = rd(GFX_PTR).wrapping_add(0x10);
+            wd(GFX_PTR, eax);
+            eax = eax.wrapping_sub(rd(0x033D_62FC));
+            s.eax = eax;
+            s.calli(rd(0x00DB_809C), &[0x033D_62F4, eax]);
+            let p = rd(GFX_PTR);
+            s.ecx = p;
+            wd(0x033D_62FC, p);
+        }
+        r.eax = s.eax;
+        r.ecx = s.ecx;
+        r.edx = s.edx;
+        r.ebx = s.ebx;
+        r.ebp = s.ebp;
+        r.esi = s.esi;
+        r.edi = s.edi;
+    }
+}
+thunk!(t_d21740, e_d21740, "ret");
+
+// bitmap_writer::vf2(x, y, a2, a3): clamp the write cursor into the image, then forward
+extern "C" fn e_c1e0d0(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_C1E0D0);
+        let g = |k: usize| rd(a as usize + k * 4);
+        let (a0, a1, a2, a3) = (g(0), g(1), g(2), g(3));
+        let ebx = r.ecx;
+        let mut esi = rd(ebx as usize + 4);
+        if esi == 0 {
+            return;
+        }
+        let ecx = rd(ebx as usize + 0x114)
+            .wrapping_sub(a1)
+            .wrapping_sub(1)
+            .wrapping_mul(rd(ebx as usize + 0x118));
+        let edx = a0.wrapping_add(a0.wrapping_mul(2));
+        let edi = ecx.wrapping_add(edx).wrapping_add(0x34);
+        let mut s = St::of(r);
+        s.ecx = ecx;
+        s.edx = edx;
+        s.ebx = ebx;
+        s.esi = esi;
+        s.edi = edi;
+        let mut store = false;
+        if (edi as i32) >= 0 && !(rd(esi as usize + 0x154) == 1 && edi > rd(esi as usize + 0x160)) {
+            match rd(esi as usize + 0x148) {
+                0 => {
+                    let eax = rd(esi as usize + 0x14C);
+                    s.eax = eax;
+                    if rd(esi as usize + 0x150) == 0 {
+                        s.eax = 0;
+                        s.call(0x00C1_8590, &[eax, edi]);
+                        store = s.eax & 0xFF != 0;
+                    }
+                }
+                2 => store = true,
+                _ => {}
+            }
+        }
+        if store {
+            wd(esi as usize + 0x15C, edi);
+        }
+        esi = rd(ebx as usize + 4);
+        let e3 = a2.wrapping_add(a2.wrapping_mul(2));
+        s.eax = a2;
+        s.esi = esi;
+        s.edx = a3;
+        s.edi = e3;
+        s.call(0x00BF_E360, &[]);
+        r.eax = s.eax;
+        r.ecx = s.ecx;
+        r.edx = s.edx;
+        r.ebp = s.ebp;
+    }
+}
+thunk!(t_c1e0d0, e_c1e0d0, "ret 0x10");
+
+// net_conn_set_state_broadcast(esi = connection, ecx = new state)
+extern "C" fn e_7f8ba0(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_7F8BA0);
+        let esi = r.esi;
+        let new = r.ecx;
+        let mut s = St::of(r);
+        let cur = rd(esi as usize + 0x3C);
+        s.eax = cur;
+        if cur != new && (cur as i32) >= 1 && (new as i32) > 1 {
+            wd(esi as usize + 0x3C, new);
+            if rb(esi as usize) != 0 {
+                let hdr: usize = if rb(0x00E8_C21C) == 0 { 3 } else { 4 };
+                let mut buf = [0u8; 16];
+                buf[0] = 0x20;
+                buf[hdr] = 0;
+                buf[hdr + 1] = rb(esi as usize + 0x3C);
+                let len = (hdr + 2) as u32;
+                let w = (len - 3) as u16;
+                buf[1] = w as u8;
+                buf[2] = (w >> 8) as u8;
+                let edi = rd(esi as usize + 0x1AC);
+                s.edi = edi;
+                s.edx = len - 3;
+                s.eax = len;
+                s.ecx = buf.as_ptr() as u32;
+                s.call(0x0081_4740, &[buf.as_ptr() as u32, len]);
+            }
+            let obj = rd(esi as usize + 0x1AC);
+            s.eax = obj;
+            if obj != 0 {
+                let f = rd(obj as usize + 0xCAC);
+                s.eax = f;
+                if f != 0 {
+                    s.calli(f, &[esi]);
+                }
+            }
+        }
+        let _ = a;
+        s.ecx = rd(0x00E8_0B50);
+        s.call(0x00C9_604F, &[]);
+        r.eax = s.eax;
+        r.ecx = s.ecx;
+        r.edx = s.edx;
+    }
+}
+thunk!(t_7f8ba0, e_7f8ba0, "ret");
+
+// cutscene_net_send_play(a0 = word): tell the other players to start a cutscene
+extern "C" fn e_4d1510(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_4D1510);
+        let mut s = St::of(r);
+        s.eax = lo(rd(0x00E8_0B50) ^ (a as u32).wrapping_sub(4 + 0x524), rb(0x0252_8B49) as u32);
+        if rb(0x0252_8B49) == 1 {
+            let edi = rd(0x0252_8C14);
+            if edi != 0
+                && !(rb(0x0252_8B56) != 0 && rb(0x0252_8B2B) == 0)
+                && rb(edi as usize + 0x3F8) != 0
+            {
+                let hdr: usize = if rb(0x00E8_BD94) == 0 { 3 } else { 4 };
+                let w0 = (rd(a as usize) & 0xFFFF) as u16;
+                let mut buf = [0u8; 16];
+                buf[0] = 0x7B;
+                buf[hdr] = 0;
+                buf[hdr + 1] = w0 as u8;
+                buf[hdr + 2] = (w0 >> 8) as u8;
+                let len = (hdr + 3) as u32;
+                buf[1] = hdr as u8;
+                buf[2] = 0;
+                s.edi = edi;
+                s.edx = len - 3;
+                s.eax = len;
+                s.ecx = buf.as_ptr() as u32;
+                s.call(0x0081_4740, &[buf.as_ptr() as u32, len]);
+                wb(0x0252_6D96, 0);
+            }
+        }
+        s.ecx = rd(0x00E8_0B50);
+        s.call(0x00C9_604F, &[]);
+        r.eax = s.eax;
+        r.ecx = s.ecx;
+        r.edx = s.edx;
+    }
+}
+thunk!(t_4d1510, e_4d1510, "ret");
+
+// scheduling_trigger::vf2(x): [this + 0xAC .. + 4 * slot() + 0x28] = x, slot() = the import's result
+extern "C" fn e_bf3e50(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_BF3E50);
+        let this = r.ecx;
+        let x = rd(a as usize);
+        let mut s = St::of(r);
+        s.esi = this;
+        let p = this.wrapping_add(0xAC);
+        s.eax = p;
+        s.calli(rd(0x00DB_80A4), &[p]);
+        wd((this as usize).wrapping_add((s.eax as usize).wrapping_mul(4)).wrapping_add(0x28), x);
+        r.eax = s.eax;
+        r.ecx = x;
+        r.edx = s.edx;
+        r.ebx = s.ebx;
+        r.ebp = s.ebp;
+        r.edi = s.edi;
+    }
+}
+thunk!(t_bf3e50, e_bf3e50, "ret 4");
+
+// hud_element_fade(a0 int, a1 int, a2 float): push three numbers onto a script call's argument stack
+extern "C" fn e_794060(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_794060);
+        let (a0, a1, a2) = (rd(a as usize) as i32, rd(a as usize + 4) as i32, rd(a as usize + 8));
+        let mut s = St::of(r);
+        s.eax = rd(0x0252_A1B8);
+        s.call(0x00CE_01E0, &[0x00E1_E474, 0, 0, 0]);
+        let obj = s.eax;
+        r.eax = obj;
+        r.ecx = s.ecx;
+        r.edx = s.edx;
+        r.ebx = s.ebx;
+        r.esi = s.esi;
+        r.edi = s.edi;
+        if obj == 0 {
+            return;
+        }
+        wd(obj as usize + 0x14, rd(0x0252_8530));
+        let vals: [u64; 3] = [(a0 as f64).to_bits(), (a1 as f64).to_bits(), (f32::from_bits(a2) as f64).to_bits()];
+        for bits in vals {
+            let ecx = rd(obj as usize + 4);
+            let edx = rd(ecx as usize + 8);
+            wd(edx as usize + 8, bits as u32);
+            wd(edx as usize + 12, (bits >> 32) as u32);
+            wd(edx as usize, 3);
+            wd(ecx as usize + 8, edx.wrapping_add(0x10));
+            wd(obj as usize + 0x1C, rd(obj as usize + 0x1C).wrapping_add(1));
+            r.ecx = ecx;
+            r.edx = edx;
+        }
+    }
+}
+thunk!(t_794060, e_794060, "ret");
+
+// page_mempool::vf21(ptr): the usable size of a block from its page index
+extern "C" fn e_c1ce20(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_C1CE20);
+        let p = rd(a as usize);
+        if p == 0 {
+            r.eax = 0;
+            return;
+        }
+        let this = r.ecx as usize;
+        let esi = rd(this + 0x4C);
+        let edi = rd(this + 0x38);
+        let diff = p.wrapping_sub(edi);
+        if esi == 0 {
+            // `div esi` raises a divide error: make the access fault instead
+            std::ptr::read_volatile(0usize as *const u32);
+            return;
+        }
+        let q = diff / esi;
+        r.edx = diff % esi;
+        if q >= rd(this + 0x50) {
+            std::ptr::read_volatile(0usize as *const u32);
+            return;
+        }
+        let ecx = esi.wrapping_mul(q);
+        let eax = rd(ecx.wrapping_add(edi) as usize);
+        let ecx = ecx.wrapping_add(edi);
+        r.ecx = ecx;
+        r.eax = eax.wrapping_mul(esi).wrapping_sub(rd(ecx as usize + 4)).wrapping_sub(8);
+    }
+}
+thunk!(t_c1ce20, e_c1ce20, "ret 4");
+
+// page_mempool::vf23(ptr): return a block to the sorted free list, merging with its neighbours
+extern "C" fn e_c1cf50(r: &mut Pushad, a: *const u32) {
+    unsafe {
+        count(IDX_C1CF50);
+        let p = rd(a as usize);
+        if p == 0 {
+            r.eax = 0;
+            return;
+        }
+        let this = r.ecx as usize;
+        let esi0 = rd(this + 0x4C);
+        let edi0 = rd(this + 0x38);
+        let diff = p.wrapping_sub(edi0);
+        if esi0 == 0 {
+            std::ptr::read_volatile(0usize as *const u32); // the divide error
+            return;
+        }
+        let mut eax = diff / esi0;
+        let esi = if eax < rd(this + 0x50) { esi0.wrapping_mul(eax).wrapping_add(edi0) } else { 0 };
+        let mut edx = rd(esi as usize);
+        wd(this + 0x44, rd(this + 0x44).wrapping_sub(edx));
+        let ebx = rd(this + 0x54);
+        let mut ebp = ebx;
+        let mut ecx = this as u32;
+        loop {
+            if ebp >= rd(this + 0x50) {
+                edx = 0;
+                break;
+            }
+            edx = rd(this + 0x4C).wrapping_mul(ebp).wrapping_add(rd(this + 0x38));
+            if edx == 0 {
+                break;
+            }
+            let edi = rd(edx as usize + 4);
+            if eax < edi {
+                break;
+            }
+            ebp = edi;
+        }
+        if eax < ebp {
+            wd(esi as usize + 4, ebx);
+            wd(this + 0x54, eax);
+        } else {
+            let edi = rd(edx as usize + 4);
+            wd(esi as usize + 4, edi);
+            wd(edx as usize + 4, eax);
+        }
+        let mut edi = rd(esi as usize).wrapping_add(eax);
+        let nxt = rd(esi as usize + 4);
+        if edi == nxt {
+            edi = if nxt >= rd(this + 0x50) { 0 } else { rd(this + 0x4C).wrapping_mul(nxt).wrapping_add(rd(this + 0x38)) };
+            ecx = rd(edi as usize).wrapping_add(rd(esi as usize));
+            wd(esi as usize, ecx);
+            ecx = rd(edi as usize + 4);
+            wd(esi as usize + 4, ecx);
+        }
+        if edx != 0 {
+            ecx = rd(edx as usize);
+            if ecx.wrapping_add(ebp) == eax {
+                eax = rd(esi as usize).wrapping_add(ecx);
+                wd(edx as usize, eax);
+                ecx = rd(esi as usize + 4);
+                wd(edx as usize + 4, ecx);
+            }
+        }
+        r.eax = eax;
+        r.ecx = ecx;
+        r.edx = edx;
+    }
+}
+thunk!(t_c1cf50, e_c1cf50, "ret 4");
+
+// =================================================================================================
+// Batch 6: math wrappers (argument and result on ST0)
+// =================================================================================================
+
+macro_rules! math_wrapper {
+    ($e:ident, $t:ident, $i:expr, $f:expr) => {
+        extern "C" fn $e(r: &mut Pushad, a: *const u32) -> f32 {
+            unsafe {
+                count($i);
+                let x = rf(a as usize) as f64;
+                let mut s = St::of(r);
+                let v = s.callf_in($f, x, &[]);
+                s.out(r);
+                v as f32
+            }
+        }
+        thunk!($t, $e, "ret");
+    };
+}
+math_wrapper!(e_40b820, t_40b820, IDX_40B820, 0x00DA_02B0);
+math_wrapper!(e_40ea20, t_40ea20, IDX_40EA20, 0x00CA_04D0);
+math_wrapper!(e_4f1ac0, t_4f1ac0, IDX_4F1AC0, 0x00DA_0550);
+
+// ==== generated: bodies, indices, table ====
+const COUNT: usize = 131;
+static CNT: [AtomicU32; COUNT] = [const { AtomicU32::new(0) }; COUNT];
+const IDX_A6ED00: usize = 0;
+const IDX_A6F590: usize = 1;
+const IDX_A74F30: usize = 2;
+const IDX_AD4DB0: usize = 3;
+const IDX_AD4DD0: usize = 4;
+const IDX_AD4E20: usize = 5;
+const IDX_AD5E30: usize = 6;
+const IDX_BA9B60: usize = 7;
+const IDX_BA9B70: usize = 8;
+const IDX_BA9B80: usize = 9;
+const IDX_BA9B90: usize = 10;
+const IDX_BA9BA0: usize = 11;
+const IDX_BA9C60: usize = 12;
+const IDX_BA9D30: usize = 13;
+const IDX_BA9D40: usize = 14;
+const IDX_BA9E70: usize = 15;
+const IDX_BA9E90: usize = 16;
+const IDX_BA9EB0: usize = 17;
+const IDX_BA9EC0: usize = 18;
+const IDX_BA9ED0: usize = 19;
+const IDX_BA9EE0: usize = 20;
+const IDX_BA9EF0: usize = 21;
+const IDX_B9CCD0: usize = 22;
+const IDX_B9D5D0: usize = 23;
+const IDX_BA0200: usize = 24;
+const IDX_BA1720: usize = 25;
+const IDX_BA2640: usize = 26;
+const IDX_BA45C0: usize = 27;
+const IDX_BA4B90: usize = 28;
+const IDX_BA5390: usize = 29;
+const IDX_BA60B0: usize = 30;
+const IDX_BA6880: usize = 31;
+const IDX_BA6F60: usize = 32;
+const IDX_BA0A40: usize = 33;
+const IDX_BA0A70: usize = 34;
+const IDX_BA2860: usize = 35;
+const IDX_BA2880: usize = 36;
+const IDX_BA3C10: usize = 37;
+const IDX_BA3C50: usize = 38;
+const IDX_BF4AA0: usize = 39;
+const IDX_BF4B20: usize = 40;
+const IDX_C00F20: usize = 41;
+const IDX_C0BDA0: usize = 42;
+const IDX_C16710: usize = 43;
+const IDX_C16720: usize = 44;
+const IDX_C16EA0: usize = 45;
+const IDX_C16ED0: usize = 46;
+const IDX_C17D20: usize = 47;
+const IDX_C20EB0: usize = 48;
+const IDX_C20ED0: usize = 49;
+const IDX_C1DEC0: usize = 50;
+const IDX_C1DE40: usize = 51;
+const IDX_BFC830: usize = 52;
+const IDX_BFC850: usize = 53;
+const IDX_B9CD20: usize = 54;
+const IDX_B9D620: usize = 55;
+const IDX_BA4BE0: usize = 56;
+const IDX_BA53E0: usize = 57;
+const IDX_BA68D0: usize = 58;
+const IDX_BA4610: usize = 59;
+const IDX_BA6100: usize = 60;
+const IDX_963580: usize = 61;
+const IDX_96D880: usize = 62;
+const IDX_98E270: usize = 63;
+const IDX_806720: usize = 64;
+const IDX_926600: usize = 65;
+const IDX_804F20: usize = 66;
+const IDX_962F50: usize = 67;
+const IDX_963540: usize = 68;
+const IDX_98E250: usize = 69;
+const IDX_A73110: usize = 70;
+const IDX_960D60: usize = 71;
+const IDX_AA6A50: usize = 72;
+const IDX_BDD100: usize = 73;
+const IDX_BDD230: usize = 74;
+const IDX_BDD260: usize = 75;
+const IDX_6C6D20: usize = 76;
+const IDX_6C6D90: usize = 77;
+const IDX_6C6E80: usize = 78;
+const IDX_6C39D0: usize = 79;
+const IDX_4DEE30: usize = 80;
+const IDX_B716E0: usize = 81;
+const IDX_7C1B80: usize = 82;
+const IDX_7C1C00: usize = 83;
+const IDX_55A710: usize = 84;
+const IDX_BFBEE0: usize = 85;
+const IDX_6DE7E0: usize = 86;
+const IDX_B93B00: usize = 87;
+const IDX_BDC9B0: usize = 88;
+const IDX_B99620: usize = 89;
+const IDX_D21450: usize = 90;
+const IDX_D21520: usize = 91;
+const IDX_D21560: usize = 92;
+const IDX_D215E0: usize = 93;
+const IDX_CF5900: usize = 94;
+const IDX_CFBBC0: usize = 95;
+const IDX_BA9C70: usize = 96;
+const IDX_BA9CC0: usize = 97;
+const IDX_BC4550: usize = 98;
+const IDX_B8DC40: usize = 99;
+const IDX_9B9030: usize = 100;
+const IDX_A7D750: usize = 101;
+const IDX_931060: usize = 102;
+const IDX_4C8B30: usize = 103;
+const IDX_BFF8E0: usize = 104;
+const IDX_AE6510: usize = 105;
+const IDX_C12090: usize = 106;
+const IDX_49EE60: usize = 107;
+const IDX_AD5090: usize = 108;
+const IDX_AD56F0: usize = 109;
+const IDX_4B4CE0: usize = 110;
+const IDX_C1D050: usize = 111;
+const IDX_98E7C0: usize = 112;
+const IDX_9B8C50: usize = 113;
+const IDX_B72800: usize = 114;
+const IDX_BF0E00: usize = 115;
+const IDX_BDDA80: usize = 116;
+const IDX_4D6330: usize = 117;
+const IDX_6C43F0: usize = 118;
+const IDX_6B3B30: usize = 119;
+const IDX_D21740: usize = 120;
+const IDX_C1E0D0: usize = 121;
+const IDX_7F8BA0: usize = 122;
+const IDX_4D1510: usize = 123;
+const IDX_BF3E50: usize = 124;
+const IDX_794060: usize = 125;
+const IDX_C1CE20: usize = 126;
+const IDX_C1CF50: usize = 127;
+const IDX_40B820: usize = 128;
+const IDX_40EA20: usize = 129;
+const IDX_4F1AC0: usize = 130;
+const B_A6ED00: [u8; 7] = [0x8B, 0x81, 0xB8, 0x00, 0x00, 0x00, 0xC3];
+const B_A6F590: [u8; 7] = [0x51, 0xE8, 0xFA, 0xFE, 0xFF, 0xFF, 0xC3];
+const B_A74F30: [u8; 18] = [0x56, 0x8B, 0xF1, 0x8B, 0x06, 0x8B, 0x50, 0x08, 0x8B, 0xCE, 0xFF, 0xD2, 0x85, 0xC0, 0x75, 0xF3, 0x5E, 0xC3];
+const B_AD4DB0: [u8; 31] = [0x8B, 0x41, 0x0C, 0x85, 0xC0, 0x74, 0x15, 0xD9, 0x44, 0x24, 0x04, 0xD9, 0x50, 0x34, 0x8B, 0x40, 0x5C, 0x3B, 0x41, 0x0C, 0x74, 0x04, 0x85, 0xC0, 0x75, 0xF1, 0xDD, 0xD8, 0xC2, 0x04, 0x00];
+const B_AD4DD0: [u8; 59] = [0x56, 0x57, 0x8B, 0xF9, 0x8B, 0x77, 0x0C, 0x85, 0xF6, 0x74, 0x2D, 0xEB, 0x03, 0x8D, 0x49, 0x00, 0xF6, 0x46, 0x54, 0x01, 0x75, 0x16, 0x83, 0x7E, 0x2C, 0x00, 0x74, 0x10, 0x8B, 0x07, 0x8B, 0x50, 0x40, 0x56, 0x8B, 0xCF, 0xFF, 0xD2, 0x8B, 0x46, 0x2C, 0xD9, 0x58, 0x58, 0x8B, 0x76, 0x5C, 0x3B, 0x77, 0x0C, 0x74, 0x04, 0x85, 0xF6, 0x75, 0xD8, 0x5F, 0x5E, 0xC3];
+const B_AD4E20: [u8; 54] = [0x8B, 0x51, 0x10, 0x8B, 0x8A, 0x4C, 0x90, 0x00, 0x00, 0x85, 0xC9, 0x74, 0x26, 0x8B, 0x49, 0x04, 0x85, 0xC9, 0x74, 0x1F, 0x8B, 0xC1, 0x25, 0xFF, 0x0F, 0x00, 0x00, 0xC1, 0xE0, 0x04, 0x8B, 0x80, 0x64, 0x9C, 0x14, 0x02, 0x85, 0xC0, 0x74, 0x0B, 0x39, 0x48, 0x44, 0x75, 0x06, 0x83, 0x78, 0x4C, 0x05, 0x74, 0x02, 0x8B, 0xC2, 0xC3];
+const B_AD5E30: [u8; 105] = [0x8B, 0x44, 0x24, 0x04, 0x8A, 0x54, 0x24, 0x08, 0x89, 0x41, 0x10, 0x33, 0xC0, 0x89, 0x41, 0x08, 0x89, 0x41, 0x0C, 0x88, 0x41, 0x04, 0x83, 0xC8, 0xFF, 0x89, 0x41, 0x14, 0x89, 0x41, 0x18, 0x89, 0x41, 0x1C, 0x89, 0x41, 0x20, 0x89, 0x41, 0x24, 0x88, 0x51, 0x2C, 0xA1, 0xA4, 0x77, 0xE8, 0x00, 0x89, 0x41, 0x14, 0x8B, 0x15, 0xAC, 0x77, 0xE8, 0x00, 0x89, 0x51, 0x18, 0xA1, 0xB4, 0x77, 0xE8, 0x00, 0x89, 0x41, 0x1C, 0x8B, 0x15, 0xBC, 0x77, 0xE8, 0x00, 0x89, 0x51, 0x20, 0xA1, 0xC4, 0x77, 0xE8, 0x00, 0x89, 0x41, 0x24, 0x8B, 0x44, 0x24, 0x10, 0x8B, 0x11, 0x8B, 0x52, 0x30, 0x50, 0x8B, 0x44, 0x24, 0x10, 0x50, 0xFF, 0xD2, 0xC2, 0x10, 0x00];
+const B_BA9B60: [u8; 10] = [0x8B, 0x44, 0x24, 0x04, 0xC6, 0x00, 0x00, 0xC2, 0x0C, 0x00];
+const B_BA9B70: [u8; 10] = [0x8B, 0x44, 0x24, 0x04, 0xC6, 0x00, 0x00, 0xC2, 0x18, 0x00];
+const B_BA9B80: [u8; 10] = [0x8B, 0x44, 0x24, 0x04, 0xC6, 0x00, 0x00, 0xC2, 0x20, 0x00];
+const B_BA9B90: [u8; 10] = [0x8B, 0x44, 0x24, 0x04, 0xC6, 0x00, 0x00, 0xC2, 0x14, 0x00];
+const B_BA9BA0: [u8; 10] = [0x8B, 0x44, 0x24, 0x04, 0xC6, 0x00, 0x00, 0xC2, 0x0C, 0x00];
+const B_BA9C60: [u8; 10] = [0x8B, 0x44, 0x24, 0x04, 0xC6, 0x00, 0x01, 0xC2, 0x0C, 0x00];
+const B_BA9D30: [u8; 10] = [0x8B, 0x44, 0x24, 0x04, 0xC6, 0x00, 0x01, 0xC2, 0x14, 0x00];
+const B_BA9D40: [u8; 10] = [0x8B, 0x44, 0x24, 0x04, 0xC6, 0x00, 0x01, 0xC2, 0x0C, 0x00];
+const B_BA9E70: [u8; 8] = [0x83, 0xE9, 0x14, 0xE9, 0x68, 0xFF, 0xFF, 0xFF];
+const B_BA9E90: [u8; 8] = [0x83, 0xE9, 0x0C, 0xE9, 0xB8, 0xFE, 0xFF, 0xFF];
+const B_BA9EB0: [u8; 8] = [0x83, 0xE9, 0x10, 0xE9, 0x98, 0xFE, 0xFF, 0xFF];
+const B_BA9EC0: [u8; 8] = [0x83, 0xE9, 0x14, 0xE9, 0x88, 0xFE, 0xFF, 0xFF];
+const B_BA9ED0: [u8; 8] = [0x83, 0xE9, 0x08, 0xE9, 0x08, 0xFF, 0xFF, 0xFF];
+const B_BA9EE0: [u8; 8] = [0x83, 0xE9, 0x0C, 0xE9, 0xF8, 0xFE, 0xFF, 0xFF];
+const B_BA9EF0: [u8; 8] = [0x83, 0xE9, 0x10, 0xE9, 0xE8, 0xFE, 0xFF, 0xFF];
+const B_B9CCD0: [u8; 66] = [0x55, 0x8B, 0x6C, 0x24, 0x08, 0x85, 0xED, 0x57, 0x8B, 0xF9, 0x75, 0x07, 0x5F, 0x33, 0xC0, 0x5D, 0xC2, 0x04, 0x00, 0x53, 0x56, 0x8B, 0x77, 0x08, 0x33, 0xDB, 0x85, 0xF6, 0x74, 0x1B, 0x8B, 0xFF, 0x56, 0xFF, 0xD5, 0x83, 0xC4, 0x04, 0x84, 0xC0, 0x74, 0x0F, 0x8B, 0x76, 0x14, 0x83, 0xC3, 0x01, 0x3B, 0x77, 0x08, 0x74, 0x04, 0x85, 0xF6, 0x75, 0xE7, 0x5E, 0x8B, 0xC3, 0x5B, 0x5F, 0x5D, 0xC2, 0x04, 0x00];
+const B_B9D5D0: [u8; 66] = [0x55, 0x8B, 0x6C, 0x24, 0x08, 0x85, 0xED, 0x57, 0x8B, 0xF9, 0x75, 0x07, 0x5F, 0x33, 0xC0, 0x5D, 0xC2, 0x04, 0x00, 0x53, 0x56, 0x8B, 0x77, 0x08, 0x33, 0xDB, 0x85, 0xF6, 0x74, 0x1B, 0x8B, 0xFF, 0x56, 0xFF, 0xD5, 0x83, 0xC4, 0x04, 0x84, 0xC0, 0x74, 0x0F, 0x8B, 0x76, 0x14, 0x83, 0xC3, 0x01, 0x3B, 0x77, 0x08, 0x74, 0x04, 0x85, 0xF6, 0x75, 0xE7, 0x5E, 0x8B, 0xC3, 0x5B, 0x5F, 0x5D, 0xC2, 0x04, 0x00];
+const B_BA0200: [u8; 66] = [0x55, 0x8B, 0x6C, 0x24, 0x08, 0x85, 0xED, 0x57, 0x8B, 0xF9, 0x75, 0x07, 0x5F, 0x33, 0xC0, 0x5D, 0xC2, 0x04, 0x00, 0x53, 0x56, 0x8B, 0x77, 0x08, 0x33, 0xDB, 0x85, 0xF6, 0x74, 0x1B, 0x8B, 0xFF, 0x56, 0xFF, 0xD5, 0x83, 0xC4, 0x04, 0x84, 0xC0, 0x74, 0x0F, 0x8B, 0x76, 0x14, 0x83, 0xC3, 0x01, 0x3B, 0x77, 0x08, 0x74, 0x04, 0x85, 0xF6, 0x75, 0xE7, 0x5E, 0x8B, 0xC3, 0x5B, 0x5F, 0x5D, 0xC2, 0x04, 0x00];
+const B_BA1720: [u8; 66] = [0x55, 0x8B, 0x6C, 0x24, 0x08, 0x85, 0xED, 0x57, 0x8B, 0xF9, 0x75, 0x07, 0x5F, 0x33, 0xC0, 0x5D, 0xC2, 0x04, 0x00, 0x53, 0x56, 0x8B, 0x77, 0x08, 0x33, 0xDB, 0x85, 0xF6, 0x74, 0x1B, 0x8B, 0xFF, 0x56, 0xFF, 0xD5, 0x83, 0xC4, 0x04, 0x84, 0xC0, 0x74, 0x0F, 0x8B, 0x76, 0x14, 0x83, 0xC3, 0x01, 0x3B, 0x77, 0x08, 0x74, 0x04, 0x85, 0xF6, 0x75, 0xE7, 0x5E, 0x8B, 0xC3, 0x5B, 0x5F, 0x5D, 0xC2, 0x04, 0x00];
+const B_BA2640: [u8; 66] = [0x55, 0x8B, 0x6C, 0x24, 0x08, 0x85, 0xED, 0x57, 0x8B, 0xF9, 0x75, 0x07, 0x5F, 0x33, 0xC0, 0x5D, 0xC2, 0x04, 0x00, 0x53, 0x56, 0x8B, 0x77, 0x08, 0x33, 0xDB, 0x85, 0xF6, 0x74, 0x1B, 0x8B, 0xFF, 0x56, 0xFF, 0xD5, 0x83, 0xC4, 0x04, 0x84, 0xC0, 0x74, 0x0F, 0x8B, 0x76, 0x14, 0x83, 0xC3, 0x01, 0x3B, 0x77, 0x08, 0x74, 0x04, 0x85, 0xF6, 0x75, 0xE7, 0x5E, 0x8B, 0xC3, 0x5B, 0x5F, 0x5D, 0xC2, 0x04, 0x00];
+const B_BA45C0: [u8; 66] = [0x55, 0x8B, 0x6C, 0x24, 0x08, 0x85, 0xED, 0x57, 0x8B, 0xF9, 0x75, 0x07, 0x5F, 0x33, 0xC0, 0x5D, 0xC2, 0x04, 0x00, 0x53, 0x56, 0x8B, 0x77, 0x08, 0x33, 0xDB, 0x85, 0xF6, 0x74, 0x1B, 0x8B, 0xFF, 0x56, 0xFF, 0xD5, 0x83, 0xC4, 0x04, 0x84, 0xC0, 0x74, 0x0F, 0x8B, 0x76, 0x14, 0x83, 0xC3, 0x01, 0x3B, 0x77, 0x08, 0x74, 0x04, 0x85, 0xF6, 0x75, 0xE7, 0x5E, 0x8B, 0xC3, 0x5B, 0x5F, 0x5D, 0xC2, 0x04, 0x00];
+const B_BA4B90: [u8; 66] = [0x55, 0x8B, 0x6C, 0x24, 0x08, 0x85, 0xED, 0x57, 0x8B, 0xF9, 0x75, 0x07, 0x5F, 0x33, 0xC0, 0x5D, 0xC2, 0x04, 0x00, 0x53, 0x56, 0x8B, 0x77, 0x08, 0x33, 0xDB, 0x85, 0xF6, 0x74, 0x1B, 0x8B, 0xFF, 0x56, 0xFF, 0xD5, 0x83, 0xC4, 0x04, 0x84, 0xC0, 0x74, 0x0F, 0x8B, 0x76, 0x14, 0x83, 0xC3, 0x01, 0x3B, 0x77, 0x08, 0x74, 0x04, 0x85, 0xF6, 0x75, 0xE7, 0x5E, 0x8B, 0xC3, 0x5B, 0x5F, 0x5D, 0xC2, 0x04, 0x00];
+const B_BA5390: [u8; 66] = [0x55, 0x8B, 0x6C, 0x24, 0x08, 0x85, 0xED, 0x57, 0x8B, 0xF9, 0x75, 0x07, 0x5F, 0x33, 0xC0, 0x5D, 0xC2, 0x04, 0x00, 0x53, 0x56, 0x8B, 0x77, 0x08, 0x33, 0xDB, 0x85, 0xF6, 0x74, 0x1B, 0x8B, 0xFF, 0x56, 0xFF, 0xD5, 0x83, 0xC4, 0x04, 0x84, 0xC0, 0x74, 0x0F, 0x8B, 0x76, 0x14, 0x83, 0xC3, 0x01, 0x3B, 0x77, 0x08, 0x74, 0x04, 0x85, 0xF6, 0x75, 0xE7, 0x5E, 0x8B, 0xC3, 0x5B, 0x5F, 0x5D, 0xC2, 0x04, 0x00];
+const B_BA60B0: [u8; 66] = [0x55, 0x8B, 0x6C, 0x24, 0x08, 0x85, 0xED, 0x57, 0x8B, 0xF9, 0x75, 0x07, 0x5F, 0x33, 0xC0, 0x5D, 0xC2, 0x04, 0x00, 0x53, 0x56, 0x8B, 0x77, 0x08, 0x33, 0xDB, 0x85, 0xF6, 0x74, 0x1B, 0x8B, 0xFF, 0x56, 0xFF, 0xD5, 0x83, 0xC4, 0x04, 0x84, 0xC0, 0x74, 0x0F, 0x8B, 0x76, 0x14, 0x83, 0xC3, 0x01, 0x3B, 0x77, 0x08, 0x74, 0x04, 0x85, 0xF6, 0x75, 0xE7, 0x5E, 0x8B, 0xC3, 0x5B, 0x5F, 0x5D, 0xC2, 0x04, 0x00];
+const B_BA6880: [u8; 66] = [0x55, 0x8B, 0x6C, 0x24, 0x08, 0x85, 0xED, 0x57, 0x8B, 0xF9, 0x75, 0x07, 0x5F, 0x33, 0xC0, 0x5D, 0xC2, 0x04, 0x00, 0x53, 0x56, 0x8B, 0x77, 0x08, 0x33, 0xDB, 0x85, 0xF6, 0x74, 0x1B, 0x8B, 0xFF, 0x56, 0xFF, 0xD5, 0x83, 0xC4, 0x04, 0x84, 0xC0, 0x74, 0x0F, 0x8B, 0x76, 0x14, 0x83, 0xC3, 0x01, 0x3B, 0x77, 0x08, 0x74, 0x04, 0x85, 0xF6, 0x75, 0xE7, 0x5E, 0x8B, 0xC3, 0x5B, 0x5F, 0x5D, 0xC2, 0x04, 0x00];
+const B_BA6F60: [u8; 66] = [0x55, 0x8B, 0x6C, 0x24, 0x08, 0x85, 0xED, 0x57, 0x8B, 0xF9, 0x75, 0x07, 0x5F, 0x33, 0xC0, 0x5D, 0xC2, 0x04, 0x00, 0x53, 0x56, 0x8B, 0x77, 0x08, 0x33, 0xDB, 0x85, 0xF6, 0x74, 0x1B, 0x8B, 0xFF, 0x56, 0xFF, 0xD5, 0x83, 0xC4, 0x04, 0x84, 0xC0, 0x74, 0x0F, 0x8B, 0x76, 0x14, 0x83, 0xC3, 0x01, 0x3B, 0x77, 0x08, 0x74, 0x04, 0x85, 0xF6, 0x75, 0xE7, 0x5E, 0x8B, 0xC3, 0x5B, 0x5F, 0x5D, 0xC2, 0x04, 0x00];
+const B_BA0A40: [u8; 40] = [0x8B, 0x41, 0x28, 0x85, 0xC0, 0x75, 0x05, 0x32, 0xC0, 0xC2, 0x10, 0x00, 0x8B, 0x4C, 0x24, 0x10, 0x8B, 0x54, 0x24, 0x0C, 0x51, 0x8B, 0x4C, 0x24, 0x0C, 0x52, 0x8B, 0x54, 0x24, 0x0C, 0x51, 0x52, 0xFF, 0xD0, 0x83, 0xC4, 0x10, 0xC2, 0x10, 0x00];
+const B_BA0A70: [u8; 34] = [0x8B, 0x44, 0x24, 0x04, 0x56, 0x50, 0x8B, 0xF1, 0xE8, 0x03, 0xFD, 0xFF, 0xFF, 0x84, 0xC0, 0x75, 0x04, 0x5E, 0xC2, 0x08, 0x00, 0x8B, 0x4C, 0x24, 0x0C, 0x89, 0x4E, 0x28, 0xB0, 0x01, 0x5E, 0xC2, 0x08, 0x00];
+const B_BA2860: [u8; 13] = [0x0F, 0xB6, 0x81, 0xF0, 0x00, 0x00, 0x00, 0xD1, 0xE8, 0x83, 0xE0, 0x01, 0xC3];
+const B_BA2880: [u8; 10] = [0x56, 0x8B, 0xF1, 0xE8, 0x38, 0x04, 0x00, 0x00, 0x5E, 0xC3];
+const B_BA3C10: [u8; 29] = [0x83, 0xB9, 0xD4, 0x00, 0x00, 0x00, 0x00, 0x75, 0x05, 0x32, 0xC0, 0xC2, 0x04, 0x00, 0x8B, 0x44, 0x24, 0x04, 0xC7, 0x00, 0x00, 0x00, 0x00, 0x00, 0xB0, 0x01, 0xC2, 0x04, 0x00];
+const B_BA3C50: [u8; 35] = [0x83, 0xB9, 0xD4, 0x00, 0x00, 0x00, 0x00, 0x74, 0x15, 0x8B, 0x4C, 0x24, 0x04, 0x8B, 0x01, 0x83, 0xF8, 0x20, 0x7D, 0x0A, 0x83, 0xC0, 0x01, 0x89, 0x01, 0xB0, 0x01, 0xC2, 0x04, 0x00, 0x32, 0xC0, 0xC2, 0x04, 0x00];
+const B_BF4AA0: [u8; 7] = [0x8B, 0x41, 0x4C, 0x89, 0x41, 0x50, 0xC3];
+const B_BF4B20: [u8; 37] = [0x56, 0x8B, 0xF1, 0x8A, 0x46, 0x04, 0x3C, 0x01, 0x74, 0x0B, 0x8B, 0x16, 0x8B, 0x42, 0x04, 0xFF, 0xD0, 0x84, 0xC0, 0x75, 0x04, 0x32, 0xC0, 0x5E, 0xC3, 0x33, 0xC0, 0x89, 0x46, 0x44, 0x89, 0x46, 0x48, 0xB0, 0x01, 0x5E, 0xC3];
+const B_C00F20: [u8; 30] = [0x8B, 0x41, 0x38, 0x8B, 0x54, 0x24, 0x04, 0x3B, 0xD0, 0x72, 0x0E, 0x8B, 0x49, 0x3C, 0x03, 0xC8, 0x3B, 0xD1, 0x73, 0x05, 0xB0, 0x01, 0xC2, 0x04, 0x00, 0x32, 0xC0, 0xC2, 0x04, 0x00];
+const B_C0BDA0: [u8; 29] = [0x8B, 0x41, 0x38, 0x8B, 0x54, 0x24, 0x04, 0x3B, 0xD0, 0x73, 0x05, 0x32, 0xC0, 0xC2, 0x04, 0x00, 0x8B, 0x49, 0x3C, 0x03, 0xC8, 0x3B, 0xD1, 0x0F, 0x92, 0xC0, 0xC2, 0x04, 0x00];
+const B_C16710: [u8; 7] = [0x8B, 0x81, 0xC8, 0x00, 0x00, 0x00, 0xC3];
+const B_C16720: [u8; 16] = [0x8B, 0x81, 0xC4, 0x00, 0x00, 0x00, 0x8B, 0x49, 0x78, 0x6B, 0xC9, 0x25, 0x8D, 0x04, 0x81, 0xC3];
+const B_C16EA0: [u8; 40] = [0x8B, 0x44, 0x24, 0x04, 0x85, 0xC0, 0x75, 0x05, 0x32, 0xC0, 0xC2, 0x04, 0x00, 0x56, 0x6A, 0x00, 0x50, 0x8D, 0x71, 0x64, 0xE8, 0xC7, 0x06, 0x00, 0x00, 0x85, 0xC0, 0x5E, 0x74, 0xEA, 0x83, 0x78, 0x0C, 0x00, 0x0F, 0x94, 0xC0, 0xC2, 0x04, 0x00];
+const B_C16ED0: [u8; 45] = [0x8B, 0x44, 0x24, 0x04, 0x85, 0xC0, 0x57, 0x8B, 0xF9, 0x75, 0x06, 0x33, 0xC0, 0x5F, 0xC2, 0x04, 0x00, 0x56, 0x6A, 0x00, 0x50, 0x8D, 0x77, 0x64, 0xE8, 0x93, 0x06, 0x00, 0x00, 0x85, 0xC0, 0x5E, 0x74, 0xE9, 0x8B, 0x40, 0x04, 0x0F, 0xAF, 0x47, 0x4C, 0x5F, 0xC2, 0x04, 0x00];
+const B_C17D20: [u8; 5] = [0xE9, 0x6B, 0x4A, 0xFE, 0xFF];
+const B_C20EB0: [u8; 28] = [0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x04, 0x85, 0xC0, 0x74, 0x10, 0x50, 0xE8, 0x70, 0xD0, 0xFD, 0xFF, 0x83, 0xC4, 0x04, 0xC7, 0x46, 0x04, 0x00, 0x00, 0x00, 0x00, 0x5E, 0xC3];
+const B_C20ED0: [u8; 9] = [0x33, 0xC0, 0x39, 0x41, 0x04, 0x0F, 0x95, 0xC0, 0xC3];
+const B_C1DEC0: [u8; 83] = [0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x04, 0x85, 0xC0, 0xC7, 0x06, 0xE4, 0xAC, 0xE5, 0x00, 0x74, 0x10, 0x50, 0xE8, 0x5A, 0x00, 0xFE, 0xFF, 0x83, 0xC4, 0x04, 0xC7, 0x46, 0x04, 0x00, 0x00, 0x00, 0x00, 0xF6, 0x44, 0x24, 0x08, 0x01, 0x74, 0x26, 0xA0, 0xF7, 0x7B, 0x52, 0x02, 0x3C, 0x01, 0x74, 0x1D, 0x68, 0xE4, 0xAD, 0x47, 0x03, 0xFF, 0x15, 0xCC, 0x80, 0xDB, 0x00, 0x8B, 0xC6, 0xE8, 0x6E, 0x09, 0x0C, 0x00, 0x68, 0xE4, 0xAD, 0x47, 0x03, 0xFF, 0x15, 0xD0, 0x80, 0xDB, 0x00, 0x8B, 0xC6, 0x5E, 0xC2, 0x04, 0x00];
+const B_C1DE40: [u8; 103] = [0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x04, 0x85, 0xC0, 0xC7, 0x86, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC7, 0x86, 0x14, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC7, 0x06, 0xE4, 0xAC, 0xE5, 0x00, 0x74, 0x10, 0x50, 0xE8, 0xC6, 0x00, 0xFE, 0xFF, 0x83, 0xC4, 0x04, 0xC7, 0x46, 0x04, 0x00, 0x00, 0x00, 0x00, 0xF6, 0x44, 0x24, 0x08, 0x01, 0x74, 0x26, 0xA0, 0xF7, 0x7B, 0x52, 0x02, 0x3C, 0x01, 0x74, 0x1D, 0x68, 0xE4, 0xAD, 0x47, 0x03, 0xFF, 0x15, 0xCC, 0x80, 0xDB, 0x00, 0x8B, 0xC6, 0xE8, 0xDA, 0x09, 0x0C, 0x00, 0x68, 0xE4, 0xAD, 0x47, 0x03, 0xFF, 0x15, 0xD0, 0x80, 0xDB, 0x00, 0x8B, 0xC6, 0x5E, 0xC2, 0x04, 0x00];
+const B_BFC830: [u8; 25] = [0x56, 0x8B, 0x74, 0x24, 0x08, 0x57, 0x8B, 0xF9, 0xE8, 0x83, 0x90, 0x01, 0x00, 0x84, 0xC0, 0x74, 0x03, 0x89, 0x77, 0x70, 0x5F, 0x5E, 0xC2, 0x04, 0x00];
+const B_BFC850: [u8; 32] = [0x56, 0x57, 0x8B, 0xF9, 0x8B, 0x77, 0x70, 0x83, 0x7E, 0x2C, 0x00, 0x76, 0x10, 0xE8, 0xCE, 0x90, 0x01, 0x00, 0x84, 0xC0, 0x74, 0x07, 0xC7, 0x47, 0x70, 0x00, 0x00, 0x00, 0x00, 0x5F, 0x5E, 0xC3];
+const B_B9CD20: [u8; 121] = [0x53, 0x8A, 0x5C, 0x24, 0x08, 0xF6, 0xC3, 0x02, 0x56, 0x8B, 0xF1, 0x74, 0x51, 0x8B, 0x46, 0xFC, 0x57, 0x68, 0xB0, 0xC3, 0xB9, 0x00, 0x8D, 0x7E, 0xFC, 0x50, 0x68, 0x98, 0x00, 0x00, 0x00, 0x56, 0xE8, 0x6B, 0xF4, 0x8D, 0xFF, 0xF6, 0xC3, 0x01, 0x74, 0x2C, 0x85, 0xFF, 0x74, 0x28, 0x8A, 0x0D, 0xF7, 0x7B, 0x52, 0x02, 0x80, 0xF9, 0x01, 0x74, 0x1D, 0x68, 0xE4, 0xAD, 0x47, 0x03, 0xFF, 0x15, 0xCC, 0x80, 0xDB, 0x00, 0x8B, 0xC7, 0xE8, 0x05, 0x1B, 0x14, 0x00, 0x68, 0xE4, 0xAD, 0x47, 0x03, 0xFF, 0x15, 0xD0, 0x80, 0xDB, 0x00, 0x8B, 0xC7, 0x5F, 0x5E, 0x5B, 0xC2, 0x04, 0x00, 0xF6, 0xC3, 0x01, 0xC7, 0x06, 0x40, 0xD2, 0xE4, 0x00, 0x74, 0x09, 0x56, 0xE8, 0x41, 0x52, 0x1F, 0x00, 0x83, 0xC4, 0x04, 0x8B, 0xC6, 0x5E, 0x5B, 0xC2, 0x04, 0x00];
+const B_B9D620: [u8; 118] = [0x53, 0x8A, 0x5C, 0x24, 0x08, 0xF6, 0xC3, 0x02, 0x56, 0x8B, 0xF1, 0x74, 0x4E, 0x8B, 0x46, 0xFC, 0x57, 0x68, 0xD0, 0xCD, 0xB9, 0x00, 0x8D, 0x7E, 0xFC, 0x50, 0x6A, 0x64, 0x56, 0xE8, 0x6E, 0xEB, 0x8D, 0xFF, 0xF6, 0xC3, 0x01, 0x74, 0x2C, 0x85, 0xFF, 0x74, 0x28, 0x8A, 0x0D, 0xF7, 0x7B, 0x52, 0x02, 0x80, 0xF9, 0x01, 0x74, 0x1D, 0x68, 0xE4, 0xAD, 0x47, 0x03, 0xFF, 0x15, 0xCC, 0x80, 0xDB, 0x00, 0x8B, 0xC7, 0xE8, 0x08, 0x12, 0x14, 0x00, 0x68, 0xE4, 0xAD, 0x47, 0x03, 0xFF, 0x15, 0xD0, 0x80, 0xDB, 0x00, 0x8B, 0xC7, 0x5F, 0x5E, 0x5B, 0xC2, 0x04, 0x00, 0xF6, 0xC3, 0x01, 0xC7, 0x06, 0x40, 0xD2, 0xE4, 0x00, 0x74, 0x09, 0x56, 0xE8, 0x44, 0x49, 0x1F, 0x00, 0x83, 0xC4, 0x04, 0x8B, 0xC6, 0x5E, 0x5B, 0xC2, 0x04, 0x00];
+const B_BA4BE0: [u8; 121] = [0x53, 0x8A, 0x5C, 0x24, 0x08, 0xF6, 0xC3, 0x02, 0x56, 0x8B, 0xF1, 0x74, 0x51, 0x8B, 0x46, 0xFC, 0x57, 0x68, 0xD0, 0x46, 0xBA, 0x00, 0x8D, 0x7E, 0xFC, 0x50, 0x68, 0x98, 0x00, 0x00, 0x00, 0x56, 0xE8, 0xAB, 0x75, 0x8D, 0xFF, 0xF6, 0xC3, 0x01, 0x74, 0x2C, 0x85, 0xFF, 0x74, 0x28, 0x8A, 0x0D, 0xF7, 0x7B, 0x52, 0x02, 0x80, 0xF9, 0x01, 0x74, 0x1D, 0x68, 0xE4, 0xAD, 0x47, 0x03, 0xFF, 0x15, 0xCC, 0x80, 0xDB, 0x00, 0x8B, 0xC7, 0xE8, 0x45, 0x9C, 0x13, 0x00, 0x68, 0xE4, 0xAD, 0x47, 0x03, 0xFF, 0x15, 0xD0, 0x80, 0xDB, 0x00, 0x8B, 0xC7, 0x5F, 0x5E, 0x5B, 0xC2, 0x04, 0x00, 0xF6, 0xC3, 0x01, 0xC7, 0x06, 0x40, 0xD2, 0xE4, 0x00, 0x74, 0x09, 0x56, 0xE8, 0x81, 0xD3, 0x1E, 0x00, 0x83, 0xC4, 0x04, 0x8B, 0xC6, 0x5E, 0x5B, 0xC2, 0x04, 0x00];
+const B_BA53E0: [u8; 121] = [0x53, 0x8A, 0x5C, 0x24, 0x08, 0xF6, 0xC3, 0x02, 0x56, 0x8B, 0xF1, 0x74, 0x51, 0x8B, 0x46, 0xFC, 0x57, 0x68, 0x80, 0x4C, 0xBA, 0x00, 0x8D, 0x7E, 0xFC, 0x50, 0x68, 0xA4, 0x00, 0x00, 0x00, 0x56, 0xE8, 0xAB, 0x6D, 0x8D, 0xFF, 0xF6, 0xC3, 0x01, 0x74, 0x2C, 0x85, 0xFF, 0x74, 0x28, 0x8A, 0x0D, 0xF7, 0x7B, 0x52, 0x02, 0x80, 0xF9, 0x01, 0x74, 0x1D, 0x68, 0xE4, 0xAD, 0x47, 0x03, 0xFF, 0x15, 0xCC, 0x80, 0xDB, 0x00, 0x8B, 0xC7, 0xE8, 0x45, 0x94, 0x13, 0x00, 0x68, 0xE4, 0xAD, 0x47, 0x03, 0xFF, 0x15, 0xD0, 0x80, 0xDB, 0x00, 0x8B, 0xC7, 0x5F, 0x5E, 0x5B, 0xC2, 0x04, 0x00, 0xF6, 0xC3, 0x01, 0xC7, 0x06, 0x40, 0xD2, 0xE4, 0x00, 0x74, 0x09, 0x56, 0xE8, 0x81, 0xCB, 0x1E, 0x00, 0x83, 0xC4, 0x04, 0x8B, 0xC6, 0x5E, 0x5B, 0xC2, 0x04, 0x00];
+const B_BA68D0: [u8; 121] = [0x53, 0x8A, 0x5C, 0x24, 0x08, 0xF6, 0xC3, 0x02, 0x56, 0x8B, 0xF1, 0x74, 0x51, 0x8B, 0x46, 0xFC, 0x57, 0x68, 0xC0, 0x61, 0xBA, 0x00, 0x8D, 0x7E, 0xFC, 0x50, 0x68, 0xA0, 0x00, 0x00, 0x00, 0x56, 0xE8, 0xBB, 0x58, 0x8D, 0xFF, 0xF6, 0xC3, 0x01, 0x74, 0x2C, 0x85, 0xFF, 0x74, 0x28, 0x8A, 0x0D, 0xF7, 0x7B, 0x52, 0x02, 0x80, 0xF9, 0x01, 0x74, 0x1D, 0x68, 0xE4, 0xAD, 0x47, 0x03, 0xFF, 0x15, 0xCC, 0x80, 0xDB, 0x00, 0x8B, 0xC7, 0xE8, 0x55, 0x7F, 0x13, 0x00, 0x68, 0xE4, 0xAD, 0x47, 0x03, 0xFF, 0x15, 0xD0, 0x80, 0xDB, 0x00, 0x8B, 0xC7, 0x5F, 0x5E, 0x5B, 0xC2, 0x04, 0x00, 0xF6, 0xC3, 0x01, 0xC7, 0x06, 0x40, 0xD2, 0xE4, 0x00, 0x74, 0x09, 0x56, 0xE8, 0x91, 0xB6, 0x1E, 0x00, 0x83, 0xC4, 0x04, 0x8B, 0xC6, 0x5E, 0x5B, 0xC2, 0x04, 0x00];
+const B_BA4610: [u8; 132] = [0x53, 0x8A, 0x5C, 0x24, 0x08, 0xF6, 0xC3, 0x02, 0x56, 0x8B, 0xF1, 0x74, 0x51, 0x8B, 0x46, 0xFC, 0x57, 0x68, 0x00, 0x28, 0xBA, 0x00, 0x8D, 0x7E, 0xFC, 0x50, 0x68, 0xF4, 0x00, 0x00, 0x00, 0x56, 0xE8, 0x7B, 0x7B, 0x8D, 0xFF, 0xF6, 0xC3, 0x01, 0x74, 0x2C, 0x85, 0xFF, 0x74, 0x28, 0x8A, 0x0D, 0xF7, 0x7B, 0x52, 0x02, 0x80, 0xF9, 0x01, 0x74, 0x1D, 0x68, 0xE4, 0xAD, 0x47, 0x03, 0xFF, 0x15, 0xCC, 0x80, 0xDB, 0x00, 0x8B, 0xC7, 0xE8, 0x15, 0xA2, 0x13, 0x00, 0x68, 0xE4, 0xAD, 0x47, 0x03, 0xFF, 0x15, 0xD0, 0x80, 0xDB, 0x00, 0x8B, 0xC7, 0x5F, 0x5E, 0x5B, 0xC2, 0x04, 0x00, 0xC7, 0x06, 0xF4, 0xDB, 0xE4, 0x00, 0xE8, 0x07, 0xE4, 0xFF, 0xFF, 0xF6, 0xC3, 0x01, 0xC7, 0x06, 0x40, 0xD2, 0xE4, 0x00, 0x74, 0x09, 0x56, 0xE8, 0x46, 0xD9, 0x1E, 0x00, 0x83, 0xC4, 0x04, 0x8B, 0xC6, 0x5E, 0x5B, 0xC2, 0x04, 0x00];
+const B_BA6100: [u8; 147] = [0x53, 0x8A, 0x5C, 0x24, 0x08, 0xF6, 0xC3, 0x02, 0x56, 0x57, 0x8B, 0xF1, 0x74, 0x50, 0x8B, 0x46, 0xFC, 0x68, 0x90, 0x54, 0xBA, 0x00, 0x8D, 0x7E, 0xFC, 0x50, 0x68, 0xCC, 0x00, 0x00, 0x00, 0x56, 0xE8, 0x8B, 0x60, 0x8D, 0xFF, 0xF6, 0xC3, 0x01, 0x74, 0x2C, 0x85, 0xFF, 0x74, 0x28, 0x8A, 0x0D, 0xF7, 0x7B, 0x52, 0x02, 0x80, 0xF9, 0x01, 0x74, 0x1D, 0x68, 0xE4, 0xAD, 0x47, 0x03, 0xFF, 0x15, 0xCC, 0x80, 0xDB, 0x00, 0x8B, 0xC7, 0xE8, 0x25, 0x87, 0x13, 0x00, 0x68, 0xE4, 0xAD, 0x47, 0x03, 0xFF, 0x15, 0xD0, 0x80, 0xDB, 0x00, 0x8B, 0xC7, 0x5F, 0x5E, 0x5B, 0xC2, 0x04, 0x00, 0x8D, 0xBE, 0x98, 0x00, 0x00, 0x00, 0x8B, 0xC7, 0xC7, 0x06, 0x54, 0xDF, 0xE4, 0x00, 0xE8, 0x1F, 0xD6, 0xFE, 0xFF, 0xF6, 0xC3, 0x01, 0xC7, 0x07, 0x00, 0x00, 0x00, 0x00, 0xC7, 0x06, 0x40, 0xD2, 0xE4, 0x00, 0x74, 0x09, 0x56, 0xE8, 0x48, 0xBE, 0x1E, 0x00, 0x83, 0xC4, 0x04, 0x5F, 0x8B, 0xC6, 0x5E, 0x5B, 0xC2, 0x04, 0x00];
+const B_963580: [u8; 28] = [0x85, 0xC0, 0x74, 0x15, 0x80, 0xB8, 0xCC, 0x03, 0x00, 0x00, 0x02, 0x75, 0x0C, 0x83, 0xB8, 0x78, 0x11, 0x00, 0x00, 0x00, 0x74, 0x03, 0xB0, 0x01, 0xC3, 0x32, 0xC0, 0xC3];
+const B_96D880: [u8; 33] = [0x50, 0xE8, 0x1A, 0x1B, 0x00, 0x00, 0x83, 0xC4, 0x04, 0x83, 0xF8, 0xFF, 0x75, 0x03, 0x32, 0xC0, 0xC3, 0x8D, 0x0C, 0x40, 0x8B, 0x04, 0x8D, 0x48, 0x0E, 0xE9, 0x00, 0xC1, 0xE8, 0x02, 0x24, 0x01, 0xC3];
+const B_98E270: [u8; 37] = [0x85, 0xD2, 0x74, 0x1B, 0x8B, 0x52, 0x44, 0x33, 0xC0, 0xB9, 0x78, 0x92, 0xC2, 0x02, 0x8B, 0xFF, 0x39, 0x11, 0x74, 0x0E, 0x83, 0xC0, 0x01, 0x83, 0xC1, 0x1C, 0x83, 0xF8, 0x18, 0x7C, 0xF1, 0x32, 0xC0, 0xC3, 0xB0, 0x01, 0xC3];
+const B_806720: [u8; 59] = [0x85, 0xC0, 0x74, 0x31, 0x8B, 0x88, 0xB0, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x74, 0x2A, 0xA1, 0x14, 0x8C, 0x52, 0x02, 0x85, 0xC0, 0x74, 0x21, 0x8B, 0x80, 0x08, 0x04, 0x00, 0x00, 0x85, 0xC0, 0x74, 0x17, 0x8A, 0x11, 0x3A, 0x90, 0xB0, 0x01, 0x00, 0x00, 0x75, 0x0A, 0xB0, 0x01, 0x84, 0x81, 0x7C, 0x06, 0x00, 0x00, 0x74, 0x05, 0x32, 0xC0, 0xC3, 0xB0, 0x01, 0xC3];
+const B_926600: [u8; 25] = [0x85, 0xC9, 0x74, 0x12, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x39, 0x41, 0x4C, 0x75, 0x08, 0x38, 0x81, 0xCC, 0x03, 0x00, 0x00, 0x74, 0x02, 0x32, 0xC0, 0xC3];
+const B_804F20: [u8; 39] = [0x85, 0xC9, 0x74, 0x19, 0x8B, 0xC1, 0x25, 0xFF, 0x0F, 0x00, 0x00, 0xC1, 0xE0, 0x04, 0x8B, 0x80, 0x64, 0x9C, 0x14, 0x02, 0x85, 0xC0, 0x74, 0x05, 0x39, 0x48, 0x44, 0x74, 0x03, 0x33, 0xC0, 0xC3, 0x8B, 0x80, 0xB0, 0x00, 0x00, 0x00, 0xC3];
+const B_962F50: [u8; 39] = [0x85, 0xC0, 0x75, 0x03, 0x32, 0xC0, 0xC3, 0x8B, 0x80, 0x80, 0x00, 0x00, 0x00, 0x8B, 0xC8, 0xC1, 0xE9, 0x04, 0xF6, 0xC1, 0x01, 0x75, 0x0A, 0xC1, 0xE8, 0x05, 0xA8, 0x01, 0x74, 0x03, 0x33, 0xC0, 0xC3, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3];
+const B_963540: [u8; 58] = [0x85, 0xC0, 0x74, 0x33, 0x8B, 0x40, 0x44, 0x85, 0xC0, 0x74, 0x2C, 0x8B, 0xC8, 0x81, 0xE1, 0xFF, 0x0F, 0x00, 0x00, 0xC1, 0xE1, 0x04, 0x8B, 0x89, 0x64, 0x9C, 0x14, 0x02, 0x85, 0xC9, 0x74, 0x17, 0x39, 0x41, 0x44, 0x75, 0x12, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x39, 0x41, 0x4C, 0x75, 0x08, 0x38, 0x81, 0xCC, 0x03, 0x00, 0x00, 0x74, 0x02, 0x32, 0xC0, 0xC3];
+const B_98E250: [u8; 24] = [0x8B, 0x44, 0x24, 0x04, 0x85, 0xC0, 0x75, 0x03, 0x32, 0xC0, 0xC3, 0x8B, 0x80, 0xC0, 0x00, 0x00, 0x00, 0xC1, 0xE8, 0x0A, 0x83, 0xE0, 0x01, 0xC3];
+const B_A73110: [u8; 27] = [0x85, 0xC9, 0x8B, 0xC1, 0x74, 0x0F, 0x3B, 0xC2, 0x74, 0x0E, 0x8B, 0x40, 0x44, 0x3B, 0xC1, 0x74, 0x04, 0x85, 0xC0, 0x75, 0xF1, 0x32, 0xC0, 0xC3, 0xB0, 0x01, 0xC3];
+const B_960D60: [u8; 48] = [0x85, 0xC0, 0x74, 0x1A, 0x8B, 0xC8, 0x81, 0xE1, 0xFF, 0x0F, 0x00, 0x00, 0xC1, 0xE1, 0x04, 0x8B, 0x89, 0x64, 0x9C, 0x14, 0x02, 0x85, 0xC9, 0x74, 0x05, 0x39, 0x41, 0x44, 0x74, 0x03, 0x33, 0xC0, 0xC3, 0x8B, 0x41, 0x4C, 0x83, 0xE8, 0x01, 0xF7, 0xD8, 0x1B, 0xC0, 0xF7, 0xD0, 0x23, 0xC1, 0xC3];
+const B_AA6A50: [u8; 57] = [0x85, 0xC0, 0x74, 0x2A, 0x8B, 0xC8, 0x81, 0xE1, 0xFF, 0x0F, 0x00, 0x00, 0xC1, 0xE1, 0x04, 0x8B, 0x89, 0x64, 0x9C, 0x14, 0x02, 0x85, 0xC9, 0x74, 0x15, 0x39, 0x41, 0x44, 0x75, 0x10, 0x83, 0x79, 0x4C, 0x05, 0x75, 0x0A, 0x52, 0xE8, 0x66, 0xFE, 0xFF, 0xFF, 0x83, 0xC4, 0x04, 0xC3, 0xD9, 0xEE, 0xD9, 0x12, 0xD9, 0x52, 0x04, 0xD9, 0x5A, 0x08, 0xC3];
+const B_BDD100: [u8; 43] = [0x85, 0xC0, 0x8B, 0x15, 0xAC, 0x43, 0xE8, 0x00, 0x7C, 0x13, 0x03, 0xC2, 0x3D, 0x00, 0xD2, 0x49, 0x6B, 0x89, 0x01, 0x7E, 0x15, 0x05, 0x00, 0x2E, 0xB6, 0x94, 0x89, 0x01, 0xC3, 0x03, 0xC2, 0x89, 0x01, 0x79, 0x07, 0x05, 0x00, 0xD2, 0x49, 0x6B, 0x89, 0x01, 0xC3];
+const B_BDD230: [u8; 42] = [0x8B, 0x00, 0x85, 0xC0, 0x7D, 0x03, 0x32, 0xC0, 0xC3, 0x8B, 0x0D, 0xAC, 0x43, 0xE8, 0x00, 0x3B, 0xC1, 0x7E, 0x0B, 0x2B, 0xC1, 0x3D, 0x00, 0xE9, 0xA4, 0x35, 0x0F, 0x9D, 0xC0, 0xC3, 0x2B, 0xC8, 0x81, 0xF9, 0x00, 0xE9, 0xA4, 0x35, 0x0F, 0x9C, 0xC0, 0xC3];
+const B_BDD260: [u8; 62] = [0x8B, 0x00, 0x85, 0xC0, 0x7D, 0x06, 0xB8, 0x00, 0xD2, 0x49, 0x6B, 0xC3, 0x8B, 0x15, 0xAC, 0x43, 0xE8, 0x00, 0x3B, 0xC2, 0x7E, 0x0F, 0x2B, 0xC2, 0x3D, 0x00, 0xE9, 0xA4, 0x35, 0x7E, 0x1E, 0x05, 0x00, 0x2E, 0xB6, 0x94, 0xC3, 0x8B, 0xCA, 0x2B, 0xC8, 0x81, 0xF9, 0x00, 0xE9, 0xA4, 0x35, 0x7E, 0x08, 0x2B, 0xC2, 0x05, 0x00, 0xD2, 0x49, 0x6B, 0xC3, 0x8B, 0xC1, 0xF7, 0xD8, 0xC3];
+const B_6C6D20: [u8; 36] = [0x80, 0x3D, 0x14, 0x7D, 0x52, 0x02, 0x00, 0x74, 0x09, 0x80, 0x3D, 0xF7, 0x7C, 0x52, 0x02, 0x00, 0x75, 0x0C, 0x80, 0x3D, 0x15, 0x7D, 0x52, 0x02, 0x00, 0x75, 0x03, 0x33, 0xC0, 0xC3, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3];
+const B_6C6D90: [u8; 32] = [0x80, 0x3D, 0x14, 0x7D, 0x52, 0x02, 0x00, 0x74, 0x14, 0xA1, 0x10, 0x7D, 0x52, 0x02, 0x80, 0xB8, 0xFF, 0x0A, 0x00, 0x00, 0x00, 0x75, 0x06, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3, 0x33, 0xC0, 0xC3];
+const B_6C6E80: [u8; 88] = [0x80, 0x3D, 0x14, 0x7D, 0x52, 0x02, 0x00, 0x56, 0x74, 0x4A, 0xF7, 0x87, 0xCC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x74, 0x04, 0xB0, 0x01, 0x5E, 0xC3, 0xA1, 0x10, 0x7D, 0x52, 0x02, 0x33, 0xF6, 0x39, 0xB0, 0xD0, 0x0A, 0x00, 0x00, 0x7E, 0x2B, 0x8D, 0xA4, 0x24, 0x00, 0x00, 0x00, 0x00, 0x8B, 0x80, 0xC8, 0x0A, 0x00, 0x00, 0x8B, 0x0C, 0xB0, 0x8B, 0x11, 0x8B, 0x42, 0x34, 0xFF, 0xD0, 0x3B, 0xF8, 0x74, 0xD2, 0xA1, 0x10, 0x7D, 0x52, 0x02, 0x83, 0xC6, 0x01, 0x3B, 0xB0, 0xD0, 0x0A, 0x00, 0x00, 0x7C, 0xDC, 0x32, 0xC0, 0x5E, 0xC3];
+const B_6C39D0: [u8; 76] = [0x53, 0x8B, 0x5C, 0x24, 0x08, 0x56, 0x33, 0xF6, 0x39, 0x35, 0xAC, 0xA4, 0x45, 0x01, 0x57, 0x7E, 0x26, 0x33, 0xFF, 0xA1, 0xA4, 0xA4, 0x45, 0x01, 0x8B, 0x0C, 0x07, 0x53, 0x51, 0xE8, 0x3E, 0x56, 0x5D, 0x00, 0x83, 0xC4, 0x08, 0x85, 0xC0, 0x74, 0x14, 0x83, 0xC6, 0x01, 0x83, 0xC7, 0x14, 0x3B, 0x35, 0xAC, 0xA4, 0x45, 0x01, 0x7C, 0xDC, 0x5F, 0x5E, 0x33, 0xC0, 0x5B, 0xC3, 0xA1, 0xA4, 0xA4, 0x45, 0x01, 0x5F, 0x8D, 0x14, 0xB6, 0x5E, 0x8D, 0x04, 0x90, 0x5B, 0xC3];
+const B_4DEE30: [u8; 71] = [0x53, 0x8B, 0x5C, 0x24, 0x08, 0x56, 0x33, 0xF6, 0x39, 0x35, 0xCC, 0x6D, 0x52, 0x02, 0x57, 0x7E, 0x29, 0x33, 0xFF, 0xA1, 0xD0, 0x6D, 0x52, 0x02, 0x8B, 0x0C, 0x07, 0x51, 0x53, 0xE8, 0xDE, 0xA1, 0x7B, 0x00, 0x83, 0xC4, 0x08, 0x85, 0xC0, 0x74, 0x18, 0x83, 0xC6, 0x01, 0x81, 0xC7, 0xD8, 0x00, 0x00, 0x00, 0x3B, 0x35, 0xCC, 0x6D, 0x52, 0x02, 0x7C, 0xD9, 0x5F, 0x5E, 0x83, 0xC8, 0xFF, 0x5B, 0xC3, 0x5F, 0x8B, 0xC6, 0x5E, 0x5B, 0xC3];
+const B_B716E0: [u8; 77] = [0x53, 0x8B, 0x5C, 0x24, 0x08, 0x85, 0xDB, 0x75, 0x04, 0x33, 0xC0, 0x5B, 0xC3, 0x56, 0x33, 0xF6, 0x39, 0x35, 0xD0, 0x7B, 0x2D, 0x02, 0x57, 0x8B, 0x3D, 0xCC, 0x7B, 0x2D, 0x02, 0x7E, 0x22, 0x90, 0x8B, 0x07, 0x53, 0x50, 0xE8, 0x27, 0x79, 0x12, 0x00, 0x83, 0xC4, 0x08, 0x85, 0xC0, 0x74, 0x17, 0x83, 0xC6, 0x01, 0x81, 0xC7, 0x98, 0x04, 0x00, 0x00, 0x3B, 0x35, 0xD0, 0x7B, 0x2D, 0x02, 0x7C, 0xDF, 0x5F, 0x5E, 0x33, 0xC0, 0x5B, 0xC3, 0x8B, 0xC7, 0x5F, 0x5E, 0x5B, 0xC3];
+const B_7C1B80: [u8; 75] = [0x85, 0xFF, 0x55, 0x8B, 0x6C, 0x24, 0x08, 0x75, 0x04, 0x33, 0xC0, 0x5D, 0xC3, 0x53, 0x8B, 0x5F, 0x20, 0x56, 0x33, 0xF6, 0x39, 0x77, 0x24, 0x7E, 0x23, 0x8D, 0xA4, 0x24, 0x00, 0x00, 0x00, 0x00, 0x8B, 0x43, 0x08, 0x55, 0x50, 0xE8, 0x86, 0x74, 0x4D, 0x00, 0x83, 0xC4, 0x08, 0x85, 0xC0, 0x74, 0x0B, 0x83, 0xC6, 0x01, 0x83, 0xC3, 0x28, 0x3B, 0x77, 0x24, 0x7C, 0xE4, 0x8B, 0xC6, 0x2B, 0x47, 0x24, 0x5E, 0xF7, 0xD8, 0x1B, 0xC0, 0x23, 0xC3, 0x5B, 0x5D, 0xC3];
+const B_7C1C00: [u8; 75] = [0x85, 0xFF, 0x55, 0x8B, 0x6C, 0x24, 0x08, 0x75, 0x04, 0x33, 0xC0, 0x5D, 0xC3, 0x53, 0x8B, 0x5F, 0x28, 0x56, 0x33, 0xF6, 0x39, 0x77, 0x2C, 0x7E, 0x23, 0x8D, 0xA4, 0x24, 0x00, 0x00, 0x00, 0x00, 0x8B, 0x43, 0x0C, 0x55, 0x50, 0xE8, 0x06, 0x74, 0x4D, 0x00, 0x83, 0xC4, 0x08, 0x85, 0xC0, 0x74, 0x0B, 0x83, 0xC6, 0x01, 0x83, 0xC3, 0x70, 0x3B, 0x77, 0x2C, 0x7C, 0xE4, 0x8B, 0xC6, 0x2B, 0x47, 0x2C, 0x5E, 0xF7, 0xD8, 0x1B, 0xC0, 0x23, 0xC3, 0x5B, 0x5D, 0xC3];
+const B_55A710: [u8; 48] = [0x8B, 0x10, 0x8B, 0xC2, 0x85, 0xC0, 0x74, 0x25, 0xEB, 0x06, 0x8D, 0x9B, 0x00, 0x00, 0x00, 0x00, 0x8B, 0x88, 0xC4, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x74, 0x05, 0x39, 0x71, 0x08, 0x74, 0x10, 0x8B, 0x80, 0xB4, 0x00, 0x00, 0x00, 0x3B, 0xC2, 0x74, 0x04, 0x85, 0xC0, 0x75, 0xE3, 0x33, 0xC0, 0xC3];
+const B_BFBEE0: [u8; 47] = [0x85, 0xC0, 0x56, 0x74, 0x22, 0x8B, 0x70, 0x08, 0x85, 0xF6, 0x74, 0x1B, 0x8D, 0x64, 0x24, 0x00, 0x8B, 0x06, 0x57, 0x50, 0xE8, 0x37, 0xD1, 0x09, 0x00, 0x83, 0xC4, 0x08, 0x85, 0xC0, 0x74, 0x0B, 0x8B, 0x76, 0x04, 0x85, 0xF6, 0x75, 0xE9, 0x33, 0xC0, 0x5E, 0xC3, 0x8B, 0xC6, 0x5E, 0xC3];
+const B_6DE7E0: [u8; 52] = [0x8B, 0x14, 0x8D, 0xD0, 0xA4, 0x45, 0x01, 0x56, 0x8B, 0x34, 0x8D, 0xE4, 0xA4, 0x45, 0x01, 0x33, 0xC0, 0x85, 0xD2, 0x57, 0x7E, 0x18, 0x8B, 0x4C, 0x24, 0x0C, 0x8B, 0x39, 0x8D, 0x4E, 0x04, 0x90, 0x39, 0x39, 0x74, 0x0D, 0x83, 0xC0, 0x01, 0x83, 0xC1, 0x34, 0x3B, 0xC2, 0x7C, 0xF2, 0x83, 0xC8, 0xFF, 0x5F, 0x5E, 0xC3];
+const B_B93B00: [u8; 59] = [0xC7, 0x46, 0x18, 0x00, 0x00, 0x00, 0x00, 0xC7, 0x46, 0x0C, 0x00, 0x00, 0x00, 0x00, 0xE8, 0x9D, 0x8E, 0x04, 0x00, 0x89, 0x46, 0x08, 0xA1, 0x08, 0xA2, 0x52, 0x02, 0x83, 0xC0, 0x01, 0x8B, 0xCE, 0x81, 0xE9, 0xF0, 0xAC, 0x1B, 0x03, 0xA3, 0x08, 0xA2, 0x52, 0x02, 0xC1, 0xF9, 0x05, 0xC1, 0xE0, 0x10, 0x03, 0xC8, 0x89, 0x4E, 0x14, 0xC6, 0x46, 0x1C, 0x00, 0xC3];
+const B_BDC9B0: [u8; 64] = [0x56, 0x33, 0xF6, 0x85, 0xC9, 0x75, 0x04, 0x33, 0xC0, 0x5E, 0xC3, 0x8A, 0x01, 0x84, 0xC0, 0x57, 0x8D, 0x79, 0x01, 0x74, 0x26, 0x0F, 0xB6, 0xC0, 0x50, 0xE8, 0xAF, 0x03, 0x0C, 0x00, 0x33, 0xC6, 0x25, 0xFF, 0x00, 0x00, 0x00, 0xC1, 0xEE, 0x08, 0x33, 0x34, 0x85, 0xB8, 0x43, 0xE8, 0x00, 0x8A, 0x07, 0x83, 0xC4, 0x04, 0x83, 0xC7, 0x01, 0x84, 0xC0, 0x75, 0xDA, 0x5F, 0x8B, 0xC6, 0x5E, 0xC3];
+const B_B99620: [u8; 103] = [0x53, 0x56, 0x33, 0xDB, 0x53, 0x8D, 0x77, 0x08, 0xE8, 0x63, 0x9F, 0xFF, 0xFF, 0x39, 0x3D, 0x34, 0xA2, 0x52, 0x02, 0x89, 0x5F, 0x20, 0x75, 0x13, 0x8B, 0x07, 0x3B, 0xC7, 0x75, 0x08, 0x89, 0x1D, 0x34, 0xA2, 0x52, 0x02, 0xEB, 0x14, 0xA3, 0x34, 0xA2, 0x52, 0x02, 0x8B, 0x47, 0x04, 0x8B, 0x0F, 0x89, 0x08, 0x8B, 0x17, 0x8B, 0x47, 0x04, 0x89, 0x42, 0x04, 0xA1, 0x30, 0xA2, 0x52, 0x02, 0x5E, 0x89, 0x5F, 0x04, 0x89, 0x1F, 0x3B, 0xC3, 0x5B, 0x75, 0x0C, 0x89, 0x3F, 0x89, 0x7F, 0x04, 0x89, 0x3D, 0x30, 0xA2, 0x52, 0x02, 0xC3, 0x8B, 0x48, 0x04, 0x89, 0x4F, 0x04, 0x89, 0x07, 0x8B, 0x50, 0x04, 0x89, 0x3A, 0x89, 0x78, 0x04, 0xC3];
+const B_D21450: [u8; 36] = [0x3B, 0x0D, 0x0C, 0xA3, 0x52, 0x02, 0x74, 0x1B, 0xA1, 0xF8, 0x62, 0x3D, 0x03, 0xC7, 0x00, 0x05, 0x00, 0x00, 0x00, 0x89, 0x48, 0x04, 0x83, 0x05, 0xF8, 0x62, 0x3D, 0x03, 0x08, 0x89, 0x0D, 0x0C, 0xA3, 0x52, 0x02, 0xC3];
+const B_D21520: [u8; 58] = [0xA1, 0xF8, 0x62, 0x3D, 0x03, 0x89, 0x48, 0x08, 0x56, 0xC1, 0xE1, 0x04, 0x8B, 0xF1, 0x8B, 0x4C, 0x24, 0x08, 0x56, 0xC7, 0x00, 0x07, 0x00, 0x00, 0x00, 0x89, 0x50, 0x04, 0x51, 0x83, 0xC0, 0x0C, 0x50, 0xE8, 0x0A, 0xF3, 0xF7, 0xFF, 0x8B, 0x15, 0xF8, 0x62, 0x3D, 0x03, 0x8D, 0x44, 0x32, 0x0C, 0x83, 0xC4, 0x0C, 0xA3, 0xF8, 0x62, 0x3D, 0x03, 0x5E, 0xC3];
+const B_D21560: [u8; 62] = [0x85, 0xD2, 0x7C, 0x39, 0xA1, 0xF8, 0x62, 0x3D, 0x03, 0x89, 0x48, 0x08, 0x56, 0xC1, 0xE1, 0x04, 0x8B, 0xF1, 0x8B, 0x4C, 0x24, 0x08, 0x56, 0xC7, 0x00, 0x07, 0x00, 0x00, 0x00, 0x89, 0x50, 0x04, 0x51, 0x83, 0xC0, 0x0C, 0x50, 0xE8, 0xC6, 0xF2, 0xF7, 0xFF, 0x8B, 0x15, 0xF8, 0x62, 0x3D, 0x03, 0x8D, 0x44, 0x32, 0x0C, 0x83, 0xC4, 0x0C, 0xA3, 0xF8, 0x62, 0x3D, 0x03, 0x5E, 0xC3];
+const B_D215E0: [u8; 58] = [0xA1, 0xF8, 0x62, 0x3D, 0x03, 0x89, 0x48, 0x08, 0x56, 0xC1, 0xE1, 0x04, 0x8B, 0xF1, 0x8B, 0x4C, 0x24, 0x08, 0x56, 0xC7, 0x00, 0x06, 0x00, 0x00, 0x00, 0x89, 0x50, 0x04, 0x51, 0x83, 0xC0, 0x0C, 0x50, 0xE8, 0x4A, 0xF2, 0xF7, 0xFF, 0x8B, 0x15, 0xF8, 0x62, 0x3D, 0x03, 0x8D, 0x44, 0x32, 0x0C, 0x83, 0xC4, 0x0C, 0xA3, 0xF8, 0x62, 0x3D, 0x03, 0x5E, 0xC3];
+const B_CF5900: [u8; 34] = [0x83, 0xC1, 0xFF, 0x83, 0xF9, 0x05, 0x77, 0x16, 0xFF, 0x24, 0x8D, 0x24, 0x59, 0xCF, 0x00, 0x03, 0xC0, 0xC3, 0x83, 0xC0, 0x01, 0xC3, 0x8D, 0x04, 0x40, 0xC3, 0x83, 0xC0, 0x02, 0xC3, 0x83, 0xC8, 0xFF, 0xC3];
+const B_CFBBC0: [u8; 50] = [0xFF, 0x15, 0x80, 0x80, 0xDB, 0x00, 0x3B, 0x05, 0x70, 0xA3, 0x52, 0x02, 0x74, 0x23, 0x83, 0x05, 0x68, 0xA3, 0x52, 0x02, 0xFF, 0xA1, 0x68, 0xA3, 0x52, 0x02, 0x75, 0x15, 0x68, 0xD0, 0x62, 0x3D, 0x03, 0xC7, 0x05, 0x74, 0xA3, 0x52, 0x02, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x15, 0xD0, 0x80, 0xDB, 0x00, 0xC3];
+const B_BA9C70: [u8; 75] = [0x8B, 0x54, 0x24, 0x10, 0x8B, 0x02, 0x8B, 0x40, 0x0C, 0x83, 0xF8, 0x0B, 0x74, 0x33, 0x83, 0xF8, 0x09, 0x74, 0x2E, 0x8B, 0x41, 0x24, 0x56, 0x8B, 0x74, 0x24, 0x1C, 0x56, 0x8B, 0x74, 0x24, 0x1C, 0x56, 0x8B, 0x74, 0x24, 0x10, 0x52, 0x8B, 0x54, 0x24, 0x1C, 0x52, 0x8B, 0x54, 0x24, 0x1C, 0x8D, 0x48, 0x0C, 0x8B, 0x01, 0x8B, 0x40, 0x04, 0x52, 0x56, 0xFF, 0xD0, 0x8B, 0xC6, 0x5E, 0xC2, 0x18, 0x00, 0x8B, 0x44, 0x24, 0x04, 0xC6, 0x00, 0x00, 0xC2, 0x18, 0x00];
+const B_BA9CC0: [u8; 102] = [0x56, 0x8B, 0x74, 0x24, 0x10, 0x8B, 0x06, 0x8B, 0x40, 0x0C, 0x83, 0xF8, 0x0B, 0x74, 0x4C, 0x83, 0xF8, 0x09, 0x74, 0x47, 0x8B, 0x54, 0x24, 0x14, 0x8B, 0x02, 0x8B, 0x40, 0x0C, 0x83, 0xF8, 0x0B, 0x74, 0x39, 0x83, 0xF8, 0x09, 0x74, 0x34, 0x8B, 0x41, 0x24, 0x57, 0x8B, 0x7C, 0x24, 0x28, 0x57, 0x8B, 0x7C, 0x24, 0x28, 0x57, 0x8B, 0x7C, 0x24, 0x28, 0x57, 0x8B, 0x7C, 0x24, 0x28, 0x57, 0x52, 0x8B, 0x54, 0x24, 0x24, 0x8D, 0x48, 0x0C, 0x8B, 0x01, 0x8B, 0x00, 0x56, 0x8B, 0x74, 0x24, 0x24, 0x52, 0x56, 0xFF, 0xD0, 0x5F, 0x8B, 0xC6, 0x5E, 0xC2, 0x20, 0x00, 0x8B, 0x44, 0x24, 0x08, 0xC6, 0x00, 0x00, 0x5E, 0xC2, 0x20, 0x00];
+const B_BC4550: [u8; 78] = [0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x8B, 0x55, 0x0C, 0xD9, 0x42, 0x10, 0xD9, 0x41, 0x04, 0xDF, 0xF1, 0xDD, 0xD8, 0x76, 0x33, 0xD9, 0x42, 0x10, 0x8B, 0x41, 0x0C, 0xD9, 0x59, 0x04, 0x0F, 0x28, 0x02, 0x0F, 0x29, 0x00, 0xD9, 0x42, 0x10, 0x8B, 0x41, 0x0C, 0xD9, 0x58, 0x10, 0x8B, 0x41, 0x0C, 0x8B, 0x52, 0x14, 0x89, 0x50, 0x14, 0x8B, 0x41, 0x0C, 0x8B, 0x50, 0x40, 0xC7, 0x44, 0x90, 0x20, 0xFF, 0xFF, 0xFF, 0xFF, 0xC6, 0x41, 0x08, 0x01, 0x8B, 0xE5, 0x5D, 0xC2, 0x08, 0x00];
+const B_B8DC40: [u8; 97] = [0x39, 0x0D, 0xBC, 0xA1, 0x52, 0x02, 0x75, 0x16, 0x8B, 0x41, 0x20, 0x3B, 0xC1, 0x75, 0x0A, 0x33, 0xD2, 0x89, 0x15, 0xBC, 0xA1, 0x52, 0x02, 0xEB, 0x19, 0xA3, 0xBC, 0xA1, 0x52, 0x02, 0x8B, 0x41, 0x24, 0x8B, 0x51, 0x20, 0x89, 0x50, 0x20, 0x8B, 0x51, 0x24, 0x8B, 0x41, 0x20, 0x89, 0x50, 0x24, 0x33, 0xD2, 0xA1, 0xC0, 0xA1, 0x52, 0x02, 0x3B, 0xC2, 0x89, 0x51, 0x24, 0x89, 0x51, 0x20, 0x75, 0x0D, 0x89, 0x49, 0x20, 0x89, 0x49, 0x24, 0x89, 0x0D, 0xC0, 0xA1, 0x52, 0x02, 0xC3, 0x8B, 0x50, 0x24, 0x89, 0x51, 0x24, 0x89, 0x41, 0x20, 0x8B, 0x50, 0x24, 0x89, 0x4A, 0x20, 0x89, 0x48, 0x24, 0xC3];
+const B_9B9030: [u8; 50] = [0x56, 0x57, 0x8B, 0x7C, 0x24, 0x0C, 0x8B, 0x77, 0x44, 0x85, 0xF6, 0x74, 0x20, 0xE8, 0xEE, 0xE9, 0x14, 0x00, 0x85, 0xC0, 0x74, 0x17, 0x83, 0x78, 0x04, 0x03, 0x75, 0x11, 0x83, 0xBF, 0x78, 0x0D, 0x00, 0x00, 0x00, 0x75, 0x08, 0x5F, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x5E, 0xC3, 0x5F, 0x33, 0xC0, 0x5E, 0xC3];
+const B_A7D750: [u8; 61] = [0x51, 0x8B, 0xCE, 0xE8, 0x28, 0xD6, 0x18, 0x00, 0x85, 0xC0, 0x0F, 0x95, 0xC0, 0x84, 0xC0, 0x75, 0x2A, 0x38, 0x05, 0xDC, 0x72, 0x52, 0x02, 0x75, 0x22, 0x8D, 0x04, 0x24, 0x50, 0x6A, 0x00, 0x6A, 0x00, 0x8B, 0xCE, 0xC7, 0x44, 0x24, 0x0C, 0x00, 0x00, 0x00, 0x00, 0xE8, 0x00, 0x03, 0x1A, 0x00, 0x83, 0xC4, 0x0C, 0x83, 0x3C, 0x24, 0x00, 0x75, 0x02, 0x32, 0xC0, 0x59, 0xC3];
+const B_931060: [u8; 57] = [0x51, 0x56, 0x8D, 0x44, 0x24, 0x04, 0x50, 0x33, 0xC0, 0xE8, 0xC2, 0xBA, 0x2A, 0x00, 0x8B, 0x15, 0x88, 0xD7, 0x15, 0x02, 0x33, 0xC9, 0x85, 0xD2, 0xB8, 0x00, 0x5B, 0xBC, 0x02, 0x7E, 0x15, 0x8B, 0x74, 0x24, 0x04, 0x39, 0x70, 0x04, 0x74, 0x0E, 0x83, 0xC1, 0x01, 0x05, 0x90, 0x00, 0x00, 0x00, 0x3B, 0xCA, 0x7C, 0xEF, 0x33, 0xC0, 0x5E, 0x59, 0xC3];
+const B_4C8B30: [u8; 75] = [0x51, 0x56, 0x8D, 0x44, 0x24, 0x04, 0x50, 0x33, 0xC0, 0x8B, 0xCF, 0xE8, 0xF0, 0x3F, 0x71, 0x00, 0x8B, 0x15, 0x44, 0x6D, 0x52, 0x02, 0x33, 0xC0, 0x85, 0xD2, 0x7E, 0x17, 0x8B, 0x74, 0x24, 0x04, 0xB9, 0x98, 0x21, 0x65, 0x02, 0x3B, 0x31, 0x74, 0x17, 0x83, 0xC0, 0x01, 0x83, 0xC1, 0x10, 0x3B, 0xC2, 0x7C, 0xF2, 0x33, 0xD2, 0x8B, 0xCF, 0x5E, 0x83, 0xC4, 0x04, 0xE9, 0x10, 0x00, 0x00, 0x00, 0xC1, 0xE0, 0x04, 0x05, 0x98, 0x21, 0x65, 0x02, 0x5E, 0x59, 0xC3];
+const B_BFF8E0: [u8; 76] = [0x53, 0x8B, 0x5C, 0x24, 0x0C, 0x55, 0x8B, 0x6C, 0x24, 0x0C, 0x6A, 0x2E, 0x57, 0xE8, 0xEE, 0xB0, 0x09, 0x00, 0x83, 0xC4, 0x08, 0x85, 0xC0, 0x75, 0x13, 0x53, 0x57, 0x55, 0xE8, 0xEF, 0x97, 0x09, 0x00, 0x83, 0xC4, 0x0C, 0xC6, 0x44, 0x2B, 0xFF, 0x00, 0x5D, 0x5B, 0xC3, 0x56, 0x2B, 0xC7, 0x8B, 0xF0, 0x8D, 0x43, 0xFF, 0x3B, 0xF0, 0x0F, 0x47, 0xF0, 0x56, 0x57, 0x55, 0xE8, 0xCF, 0x97, 0x09, 0x00, 0x83, 0xC4, 0x0C, 0xC6, 0x04, 0x2E, 0x00, 0x5E, 0x5D, 0x5B, 0xC3];
+const B_AE6510: [u8; 79] = [0x85, 0xC0, 0x56, 0x74, 0x26, 0x8B, 0x70, 0x08, 0x85, 0xF6, 0x74, 0x1F, 0x8D, 0x64, 0x24, 0x00, 0x8B, 0x06, 0x68, 0xD4, 0x6A, 0xE4, 0x00, 0x50, 0xE8, 0x03, 0x2B, 0x1B, 0x00, 0x83, 0xC4, 0x08, 0x85, 0xC0, 0x74, 0x0B, 0x8B, 0x76, 0x04, 0x85, 0xF6, 0x75, 0xE5, 0x32, 0xC0, 0x5E, 0xC3, 0x6A, 0x01, 0x68, 0xA0, 0xDF, 0x12, 0x03, 0x8B, 0xC6, 0xE8, 0x73, 0x15, 0x00, 0x00, 0x83, 0xC4, 0x08, 0x84, 0xC0, 0x74, 0xE7, 0x80, 0x25, 0xA0, 0xDF, 0x12, 0x03, 0xFE, 0xB0, 0x01, 0x5E, 0xC3];
+const B_C12090: [u8; 49] = [0xB9, 0x78, 0xE7, 0x34, 0x02, 0xB8, 0xA0, 0x29, 0xE8, 0x00, 0x8D, 0x9B, 0x00, 0x00, 0x00, 0x00, 0x8B, 0x10, 0x89, 0x11, 0x83, 0xC0, 0x04, 0x83, 0xC1, 0x08, 0x3D, 0xFC, 0x2A, 0xE8, 0x00, 0x7C, 0xEF, 0x68, 0x60, 0x2F, 0xBA, 0x00, 0xB9, 0x94, 0xE7, 0xEB, 0x00, 0xE8, 0x00, 0x25, 0xF9, 0xFF, 0xC3];
+const B_49EE60: [u8; 26] = [0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x08, 0xD9, 0x45, 0x08, 0xD9, 0xE1, 0xD9, 0x5C, 0x24, 0x04, 0xD9, 0x44, 0x24, 0x04, 0x8B, 0xE5, 0x5D, 0xC3];
+const B_AD5090: [u8; 106] = [0x56, 0x57, 0x8B, 0xF9, 0x83, 0x7F, 0x10, 0x00, 0x74, 0x5D, 0x8B, 0x77, 0x0C, 0x85, 0xF6, 0x74, 0x56, 0xD9, 0x05, 0xD0, 0xA6, 0x52, 0x02, 0x6A, 0x00, 0x83, 0xEC, 0x0C, 0x8B, 0xC4, 0xD9, 0x18, 0x83, 0xEC, 0x0C, 0xD9, 0x05, 0xD4, 0xA6, 0x52, 0x02, 0x8B, 0xCF, 0xD9, 0x58, 0x04, 0xD9, 0x05, 0xD8, 0xA6, 0x52, 0x02, 0xD9, 0x58, 0x08, 0x8B, 0xC4, 0xD9, 0x05, 0xD0, 0xA6, 0x52, 0x02, 0x56, 0xD9, 0x18, 0xD9, 0x05, 0xD4, 0xA6, 0x52, 0x02, 0xD9, 0x58, 0x04, 0xD9, 0x05, 0xD8, 0xA6, 0x52, 0x02, 0xD9, 0x58, 0x08, 0x8B, 0x07, 0x8B, 0x50, 0x28, 0xFF, 0xD2, 0x8B, 0x76, 0x5C, 0x3B, 0x77, 0x0C, 0x74, 0x04, 0x85, 0xF6, 0x75, 0xAA, 0x5F, 0x5E, 0xC3];
+const B_AD56F0: [u8; 142] = [0x53, 0x56, 0x57, 0x8B, 0xF9, 0x8B, 0x77, 0x0C, 0x85, 0xF6, 0x74, 0x7C, 0x8B, 0x5C, 0x24, 0x10, 0x8B, 0x46, 0x30, 0x85, 0xC0, 0x79, 0x14, 0x0F, 0xB6, 0x0D, 0x27, 0xCF, 0xEB, 0x00, 0xC1, 0xE8, 0x18, 0x83, 0xE0, 0x7F, 0x83, 0xE1, 0x7F, 0x3B, 0xC1, 0x75, 0x03, 0x83, 0xC8, 0xFF, 0x3B, 0xC3, 0x75, 0x4A, 0xD9, 0x05, 0xD0, 0xA6, 0x52, 0x02, 0x6A, 0x00, 0x83, 0xEC, 0x0C, 0x8B, 0xC4, 0xD9, 0x18, 0x83, 0xEC, 0x0C, 0xD9, 0x05, 0xD4, 0xA6, 0x52, 0x02, 0x8B, 0xCF, 0xD9, 0x58, 0x04, 0xD9, 0x05, 0xD8, 0xA6, 0x52, 0x02, 0xD9, 0x58, 0x08, 0x8B, 0xC4, 0xD9, 0x05, 0xD0, 0xA6, 0x52, 0x02, 0x56, 0xD9, 0x18, 0xD9, 0x05, 0xD4, 0xA6, 0x52, 0x02, 0xD9, 0x58, 0x04, 0xD9, 0x05, 0xD8, 0xA6, 0x52, 0x02, 0xD9, 0x58, 0x08, 0x8B, 0x17, 0x8B, 0x42, 0x28, 0xFF, 0xD0, 0x8B, 0x76, 0x5C, 0x3B, 0x77, 0x0C, 0x74, 0x04, 0x85, 0xF6, 0x75, 0x88, 0x5F, 0x5E, 0x5B, 0xC2, 0x04, 0x00];
+const B_4B4CE0: [u8; 143] = [0xD9, 0x05, 0xB0, 0x2A, 0x61, 0x02, 0x8B, 0x54, 0x24, 0x04, 0xD9, 0x05, 0xB4, 0x2A, 0x61, 0x02, 0xD9, 0xC0, 0xDE, 0xEA, 0xD9, 0x05, 0xB8, 0x2A, 0x61, 0x02, 0xDE, 0xCA, 0xDE, 0xC1, 0xD9, 0x5C, 0x24, 0x04, 0xD9, 0x44, 0x24, 0x04, 0xD8, 0x22, 0xD8, 0x0D, 0xC0, 0x2A, 0x61, 0x02, 0xD8, 0x02, 0xD9, 0x1A, 0xD9, 0x05, 0xC8, 0x2A, 0x61, 0x02, 0xD9, 0x05, 0xCC, 0x2A, 0x61, 0x02, 0xD9, 0xC0, 0xDE, 0xEA, 0xD9, 0x05, 0xD0, 0x2A, 0x61, 0x02, 0xDE, 0xCA, 0xDE, 0xC1, 0xD9, 0x5C, 0x24, 0x04, 0xD9, 0x44, 0x24, 0x04, 0xD8, 0x21, 0xD8, 0x0D, 0xD8, 0x2A, 0x61, 0x02, 0xD8, 0x01, 0xD9, 0x19, 0xD9, 0x05, 0xE0, 0x2A, 0x61, 0x02, 0xD9, 0x05, 0xE4, 0x2A, 0x61, 0x02, 0xD9, 0xC0, 0xDE, 0xEA, 0xD9, 0x05, 0xE8, 0x2A, 0x61, 0x02, 0xDE, 0xCA, 0xDE, 0xC1, 0xD9, 0x5C, 0x24, 0x04, 0xD9, 0x44, 0x24, 0x04, 0xD8, 0x20, 0xD8, 0x0D, 0xF0, 0x2A, 0x61, 0x02, 0xD8, 0x00, 0xD9, 0x18, 0xC3];
+const B_C1D050: [u8; 154] = [0x8B, 0x15, 0xF0, 0xB2, 0x47, 0x03, 0x56, 0x8B, 0x71, 0x50, 0x3B, 0xD6, 0x72, 0x10, 0xC7, 0x05, 0xF0, 0xB2, 0x47, 0x03, 0x00, 0x00, 0x00, 0x00, 0x32, 0xC0, 0x5E, 0xC2, 0x08, 0x00, 0xA1, 0x5C, 0x01, 0xEE, 0x00, 0x83, 0xF8, 0xFF, 0x75, 0x08, 0x8B, 0x41, 0x54, 0xA3, 0x5C, 0x01, 0xEE, 0x00, 0x3B, 0xC2, 0x75, 0x2E, 0x8B, 0x41, 0x4C, 0x0F, 0xAF, 0xC2, 0x03, 0x41, 0x38, 0x8B, 0x4C, 0x24, 0x08, 0x8B, 0x30, 0x89, 0x31, 0x8B, 0x74, 0x24, 0x0C, 0xC6, 0x06, 0x00, 0x8B, 0x40, 0x04, 0x03, 0x11, 0xA3, 0x5C, 0x01, 0xEE, 0x00, 0x89, 0x15, 0xF0, 0xB2, 0x47, 0x03, 0xB0, 0x01, 0x5E, 0xC2, 0x08, 0x00, 0x8B, 0x4C, 0x24, 0x08, 0x73, 0x19, 0x8B, 0x44, 0x24, 0x0C, 0x2B, 0xF2, 0x89, 0x31, 0xC6, 0x00, 0x01, 0x03, 0x11, 0xB0, 0x01, 0x89, 0x15, 0xF0, 0xB2, 0x47, 0x03, 0x5E, 0xC2, 0x08, 0x00, 0x2B, 0xC2, 0x89, 0x01, 0x8B, 0x44, 0x24, 0x0C, 0xC6, 0x00, 0x01, 0x03, 0x11, 0xB0, 0x01, 0x89, 0x15, 0xF0, 0xB2, 0x47, 0x03, 0x5E, 0xC2, 0x08, 0x00];
+const B_98E7C0: [u8; 123] = [0x85, 0xFF, 0x75, 0x03, 0x33, 0xC0, 0xC3, 0x80, 0xBF, 0xCC, 0x03, 0x00, 0x00, 0x02, 0x75, 0x0C, 0xF6, 0x87, 0xC6, 0x11, 0x00, 0x00, 0x01, 0x74, 0x03, 0x8B, 0xC7, 0xC3, 0x8B, 0x87, 0xA4, 0x02, 0x00, 0x00, 0x85, 0xC0, 0x53, 0x56, 0x74, 0x4E, 0x8B, 0xC8, 0x81, 0xE1, 0xFF, 0x0F, 0x00, 0x00, 0xC1, 0xE1, 0x04, 0x8B, 0xB1, 0x64, 0x9C, 0x14, 0x02, 0x85, 0xF6, 0x74, 0x39, 0x39, 0x46, 0x44, 0x75, 0x34, 0x83, 0x7E, 0x4C, 0x01, 0x75, 0x2E, 0x8B, 0x9E, 0x80, 0x00, 0x00, 0x00, 0xF6, 0xC3, 0x0B, 0x75, 0x23, 0x56, 0xE8, 0x17, 0x6E, 0xFF, 0xFF, 0x83, 0xC4, 0x04, 0x84, 0xC0, 0x75, 0x16, 0xC1, 0xEB, 0x04, 0xF6, 0xC3, 0x01, 0x75, 0x0E, 0xF7, 0x86, 0xC8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x8B, 0xC6, 0x75, 0x02, 0x8B, 0xC7, 0x5E, 0x5B, 0xC3];
+const B_9B8C50: [u8; 83] = [0x85, 0xF6, 0x74, 0x4C, 0x8B, 0x46, 0x44, 0x85, 0xC0, 0x74, 0x45, 0x8B, 0x0D, 0x9C, 0xCE, 0xEB, 0x00, 0x85, 0xC9, 0x74, 0x14, 0x3B, 0x41, 0x44, 0x75, 0x0F, 0xA1, 0xA0, 0xCE, 0xEB, 0x00, 0x83, 0xF8, 0x07, 0x74, 0x05, 0x83, 0xF8, 0x08, 0x75, 0x27, 0x8B, 0xC6, 0xE8, 0x60, 0x06, 0x00, 0x00, 0x84, 0xC0, 0x75, 0x1C, 0x8B, 0x8E, 0x74, 0x0D, 0x00, 0x00, 0xE8, 0x61, 0x9C, 0x12, 0x00, 0x85, 0xFF, 0x74, 0x06, 0x3B, 0xC7, 0x0F, 0x94, 0xC0, 0xC3, 0xF7, 0xD8, 0x1B, 0xC0, 0xF7, 0xD8, 0xC3, 0x32, 0xC0, 0xC3];
+const B_B72800: [u8; 32] = [0x85, 0xC0, 0x74, 0x19, 0x8B, 0x40, 0x34, 0x83, 0xF8, 0x16, 0x77, 0x11, 0x0F, 0xB6, 0x80, 0x28, 0x28, 0xB7, 0x00, 0xFF, 0x24, 0x85, 0x20, 0x28, 0xB7, 0x00, 0xB0, 0x01, 0xC3, 0x32, 0xC0, 0xC3];
+const B_BF0E00: [u8; 46] = [0xD9, 0x44, 0x24, 0x04, 0xD8, 0x64, 0x24, 0x08, 0xD9, 0x5C, 0x24, 0x04, 0xD9, 0x44, 0x24, 0x04, 0xD9, 0x44, 0x24, 0x0C, 0xDB, 0xF1, 0x76, 0x0F, 0xD9, 0xC9, 0xD9, 0xE0, 0xD9, 0xC9, 0xDF, 0xF1, 0xDD, 0xD8, 0x76, 0x07, 0xB0, 0x01, 0xC3, 0xDD, 0xD9, 0xDD, 0xD8, 0x32, 0xC0, 0xC3];
+const B_BDDA80: [u8; 95] = [0x51, 0xD9, 0x01, 0xD9, 0x1C, 0x24, 0xDD, 0x05, 0xC0, 0xBF, 0xE5, 0x00, 0xD9, 0x04, 0x24, 0xDB, 0xF1, 0x76, 0x3C, 0xDD, 0x05, 0xB8, 0xBF, 0xE5, 0x00, 0xDB, 0xF1, 0xDD, 0xD9, 0x76, 0x30, 0xD9, 0x41, 0x04, 0xD9, 0x1C, 0x24, 0xD9, 0x04, 0x24, 0xDB, 0xF2, 0x76, 0x21, 0xD9, 0xC9, 0xDB, 0xF1, 0xDD, 0xD9, 0x76, 0x1B, 0xD9, 0x41, 0x08, 0xD9, 0x1C, 0x24, 0xD9, 0x04, 0x24, 0xDB, 0xF2, 0xDD, 0xDA, 0x76, 0x14, 0xDF, 0xF1, 0xDD, 0xD8, 0x76, 0x12, 0xB0, 0x01, 0x59, 0xC3, 0xDD, 0xD8, 0xDD, 0xD8, 0x32, 0xC0, 0xDD, 0xD8, 0x59, 0xC3, 0xDD, 0xD9, 0xDD, 0xD8, 0x32, 0xC0, 0x59, 0xC3];
+const B_4D6330: [u8; 164] = [0x51, 0xF6, 0x05, 0x6C, 0x05, 0x49, 0x03, 0x01, 0x53, 0x8B, 0x5C, 0x24, 0x14, 0x55, 0x56, 0x57, 0x75, 0x16, 0x83, 0x0D, 0x6C, 0x05, 0x49, 0x03, 0x01, 0xB9, 0x8C, 0xD5, 0xDD, 0x00, 0xE8, 0x5D, 0x66, 0x70, 0x00, 0xA3, 0x68, 0x05, 0x49, 0x03, 0xB8, 0x02, 0x00, 0x00, 0x00, 0x84, 0x05, 0x6C, 0x05, 0x49, 0x03, 0x75, 0x15, 0x09, 0x05, 0x6C, 0x05, 0x49, 0x03, 0xB9, 0x94, 0xD5, 0xDD, 0x00, 0xE8, 0x3B, 0x66, 0x70, 0x00, 0xA3, 0x64, 0x05, 0x49, 0x03, 0x33, 0xF6, 0x39, 0x74, 0x24, 0x1C, 0x7E, 0x4C, 0x8B, 0x6C, 0x24, 0x18, 0x81, 0xED, 0xD8, 0xFB, 0xF6, 0x00, 0x8B, 0x84, 0xB5, 0xD8, 0xFB, 0xF6, 0x00, 0x83, 0xB8, 0x1C, 0x01, 0x00, 0x00, 0x00, 0x7E, 0x29, 0x85, 0xDB, 0x8B, 0x0C, 0xB5, 0xD8, 0xFB, 0xF6, 0x00, 0x8B, 0xB9, 0xF4, 0x00, 0x00, 0x00, 0x74, 0x0A, 0x53, 0x50, 0xE8, 0xFC, 0xF7, 0xFF, 0xFF, 0x83, 0xC4, 0x08, 0x80, 0x7C, 0x24, 0x24, 0x00, 0x74, 0x07, 0x8B, 0xC7, 0xE8, 0x7B, 0xF4, 0xFF, 0xFF, 0x83, 0xC6, 0x01, 0x3B, 0x74, 0x24, 0x1C, 0x7C, 0xBE, 0x5F, 0x5E, 0x5D, 0x5B, 0x59, 0xC3];
+const B_6C43F0: [u8; 122] = [0x51, 0x56, 0x57, 0xE8, 0xD8, 0x36, 0x13, 0x00, 0x84, 0xC0, 0x75, 0x09, 0xE8, 0x6F, 0x00, 0x00, 0x00, 0x5F, 0x5E, 0x59, 0xC3, 0x80, 0x3D, 0x1E, 0x7D, 0x52, 0x02, 0x00, 0x75, 0x58, 0x80, 0x3D, 0x14, 0x7D, 0x52, 0x02, 0x00, 0x74, 0x09, 0x80, 0x3D, 0xF7, 0x7C, 0x52, 0x02, 0x00, 0x75, 0x09, 0x80, 0x3D, 0x15, 0x7D, 0x52, 0x02, 0x00, 0x74, 0x3D, 0xA1, 0x10, 0x7D, 0x52, 0x02, 0x85, 0xC0, 0xB1, 0x01, 0x88, 0x0D, 0x1E, 0x7D, 0x52, 0x02, 0x74, 0x0F, 0x80, 0xB8, 0x04, 0x0B, 0x00, 0x00, 0x00, 0x74, 0x06, 0x88, 0x0D, 0x1F, 0x7D, 0x52, 0x02, 0xBF, 0x80, 0xC6, 0xE0, 0x00, 0xBE, 0xE8, 0xC6, 0xE0, 0x00, 0xE8, 0x88, 0x05, 0x13, 0x00, 0x50, 0xE8, 0xC2, 0xA3, 0xFF, 0xFF, 0x83, 0xC4, 0x04, 0xE8, 0xFA, 0xA5, 0xFF, 0xFF, 0x5F, 0x5E, 0x59, 0xC3];
+const B_6B3B30: [u8; 121] = [0x51, 0xA1, 0x50, 0x0B, 0xE8, 0x00, 0x33, 0xC4, 0x89, 0x04, 0x24, 0x80, 0x3D, 0x5A, 0x7B, 0x52, 0x02, 0x00, 0x75, 0x59, 0x80, 0x7F, 0x3C, 0x00, 0x75, 0x53, 0x53, 0x33, 0xDB, 0x39, 0x5F, 0x08, 0x56, 0x8D, 0x77, 0x0C, 0x7E, 0x29, 0x8B, 0x0E, 0x8B, 0x41, 0x08, 0x8D, 0x04, 0x40, 0x8B, 0x04, 0xC5, 0x24, 0xA8, 0x7D, 0x02, 0x85, 0xC0, 0x74, 0x32, 0x56, 0x51, 0xFF, 0xD0, 0x83, 0xC4, 0x08, 0x84, 0xC0, 0x74, 0x27, 0x83, 0xC3, 0x01, 0x83, 0xC6, 0x0C, 0x3B, 0x5F, 0x08, 0x7C, 0xD7, 0x80, 0x7F, 0x3C, 0x00, 0x75, 0x16, 0x80, 0x3D, 0x5A, 0x7B, 0x52, 0x02, 0x00, 0x75, 0x0D, 0x80, 0x3D, 0x23, 0xDD, 0xE8, 0x00, 0x00, 0x74, 0x04, 0xC6, 0x47, 0x3C, 0x01, 0x5E, 0x5B, 0x8B, 0x0C, 0x24, 0x33, 0xCC, 0xE8, 0xA8, 0x24, 0x5E, 0x00, 0x59, 0xC3];
+const B_D21740: [u8; 165] = [0x83, 0xF9, 0x20, 0xA1, 0xF8, 0x62, 0x3D, 0x03, 0x75, 0x5C, 0x33, 0xC9, 0x85, 0xD2, 0x7E, 0x2F, 0x53, 0x8D, 0x1C, 0x8D, 0x00, 0x00, 0x00, 0x00, 0xC7, 0x00, 0x0B, 0x00, 0x00, 0x00, 0xC7, 0x40, 0x04, 0x06, 0x00, 0x00, 0x00, 0x89, 0x58, 0x08, 0xC7, 0x40, 0x0C, 0x02, 0x00, 0x00, 0x00, 0x83, 0xC1, 0x01, 0x83, 0xC0, 0x10, 0x3B, 0xCA, 0x7C, 0xD8, 0xA1, 0xF8, 0x62, 0x3D, 0x03, 0x5B, 0xC1, 0xE2, 0x04, 0x03, 0xC2, 0xA3, 0xF8, 0x62, 0x3D, 0x03, 0x2B, 0x05, 0xFC, 0x62, 0x3D, 0x03, 0x50, 0x68, 0xF4, 0x62, 0x3D, 0x03, 0xFF, 0x15, 0x9C, 0x80, 0xDB, 0x00, 0xA1, 0xF8, 0x62, 0x3D, 0x03, 0xA3, 0xFC, 0x62, 0x3D, 0x03, 0xC3, 0xC7, 0x00, 0x0B, 0x00, 0x00, 0x00, 0x89, 0x48, 0x04, 0xC7, 0x40, 0x08, 0x00, 0x00, 0x00, 0x00, 0x89, 0x50, 0x0C, 0xA1, 0xF8, 0x62, 0x3D, 0x03, 0x83, 0xC0, 0x10, 0xA3, 0xF8, 0x62, 0x3D, 0x03, 0x2B, 0x05, 0xFC, 0x62, 0x3D, 0x03, 0x50, 0x68, 0xF4, 0x62, 0x3D, 0x03, 0xFF, 0x15, 0x9C, 0x80, 0xDB, 0x00, 0x8B, 0x0D, 0xF8, 0x62, 0x3D, 0x03, 0x89, 0x0D, 0xFC, 0x62, 0x3D, 0x03, 0xC3];
+const B_C1E0D0: [u8; 153] = [0x53, 0x8B, 0xD9, 0x56, 0x8B, 0x73, 0x04, 0x85, 0xF6, 0x0F, 0x84, 0x85, 0x00, 0x00, 0x00, 0x8B, 0x8B, 0x14, 0x01, 0x00, 0x00, 0x2B, 0x4C, 0x24, 0x10, 0x8B, 0x44, 0x24, 0x0C, 0x83, 0xE9, 0x01, 0x0F, 0xAF, 0x8B, 0x18, 0x01, 0x00, 0x00, 0x8D, 0x14, 0x40, 0x57, 0x8D, 0x7C, 0x11, 0x34, 0x85, 0xFF, 0x7C, 0x4D, 0x83, 0xBE, 0x54, 0x01, 0x00, 0x00, 0x01, 0x75, 0x08, 0x3B, 0xBE, 0x60, 0x01, 0x00, 0x00, 0x77, 0x3C, 0x8B, 0x86, 0x48, 0x01, 0x00, 0x00, 0x83, 0xE8, 0x00, 0x74, 0x0C, 0x83, 0xE8, 0x01, 0x74, 0x2C, 0x83, 0xE8, 0x01, 0x74, 0x21, 0xEB, 0x25, 0x83, 0xBE, 0x50, 0x01, 0x00, 0x00, 0x00, 0x8B, 0x86, 0x4C, 0x01, 0x00, 0x00, 0x75, 0x16, 0x57, 0x50, 0x33, 0xC0, 0xE8, 0x4D, 0xA4, 0xFF, 0xFF, 0x83, 0xC4, 0x08, 0x84, 0xC0, 0x74, 0x06, 0x89, 0xBE, 0x5C, 0x01, 0x00, 0x00, 0x8B, 0x44, 0x24, 0x18, 0x8B, 0x73, 0x04, 0x8B, 0x54, 0x24, 0x1C, 0x8D, 0x3C, 0x40, 0xE8, 0xFD, 0x01, 0xFE, 0xFF, 0x5F, 0x5E, 0x5B, 0xC2, 0x10, 0x00];
+const B_7F8BA0: [u8; 173] = [0x81, 0xEC, 0x20, 0x05, 0x00, 0x00, 0xA1, 0x50, 0x0B, 0xE8, 0x00, 0x33, 0xC4, 0x89, 0x84, 0x24, 0x1C, 0x05, 0x00, 0x00, 0x8B, 0x46, 0x3C, 0x3B, 0xC1, 0x57, 0x74, 0x7B, 0x83, 0xF8, 0x01, 0x7C, 0x76, 0x83, 0xF9, 0x01, 0x7E, 0x71, 0x80, 0x3E, 0x00, 0x89, 0x4E, 0x3C, 0x74, 0x4F, 0x80, 0x3D, 0x1C, 0xC2, 0xE8, 0x00, 0x00, 0xC6, 0x44, 0x24, 0x04, 0x20, 0xB8, 0x03, 0x00, 0x00, 0x00, 0x74, 0x05, 0xB8, 0x04, 0x00, 0x00, 0x00, 0x8B, 0xBE, 0xAC, 0x01, 0x00, 0x00, 0x0F, 0xB7, 0xC8, 0x83, 0xC0, 0x01, 0x0F, 0xB7, 0xD0, 0xC6, 0x44, 0x0C, 0x04, 0x00, 0x8A, 0x4E, 0x3C, 0x88, 0x4C, 0x14, 0x04, 0x83, 0xC0, 0x01, 0x8D, 0x50, 0xFD, 0x0F, 0xB7, 0xC0, 0x50, 0x8D, 0x4C, 0x24, 0x08, 0x51, 0x66, 0x89, 0x54, 0x24, 0x0D, 0xE8, 0x26, 0xBB, 0x01, 0x00, 0x83, 0xC4, 0x08, 0x8B, 0x86, 0xAC, 0x01, 0x00, 0x00, 0x85, 0xC0, 0x74, 0x10, 0x8B, 0x80, 0xAC, 0x0C, 0x00, 0x00, 0x85, 0xC0, 0x74, 0x06, 0x56, 0xFF, 0xD0, 0x83, 0xC4, 0x04, 0x8B, 0x8C, 0x24, 0x20, 0x05, 0x00, 0x00, 0x5F, 0x33, 0xCC, 0xE8, 0x09, 0xD4, 0x49, 0x00, 0x81, 0xC4, 0x20, 0x05, 0x00, 0x00, 0xC3];
+const B_4D1510: [u8; 175] = [0x81, 0xEC, 0x24, 0x05, 0x00, 0x00, 0xA1, 0x50, 0x0B, 0xE8, 0x00, 0x33, 0xC4, 0x89, 0x84, 0x24, 0x20, 0x05, 0x00, 0x00, 0xA0, 0x49, 0x8B, 0x52, 0x02, 0x3C, 0x01, 0x57, 0x75, 0x7B, 0x8B, 0x3D, 0x14, 0x8C, 0x52, 0x02, 0x85, 0xFF, 0x74, 0x71, 0x80, 0x3D, 0x56, 0x8B, 0x52, 0x02, 0x00, 0x74, 0x09, 0x80, 0x3D, 0x2B, 0x8B, 0x52, 0x02, 0x00, 0x74, 0x5F, 0x80, 0xBF, 0xF8, 0x03, 0x00, 0x00, 0x00, 0x74, 0x56, 0x80, 0x3D, 0x94, 0xBD, 0xE8, 0x00, 0x00, 0xC6, 0x44, 0x24, 0x08, 0x7B, 0xB8, 0x03, 0x00, 0x00, 0x00, 0x74, 0x05, 0xB8, 0x04, 0x00, 0x00, 0x00, 0x0F, 0xB7, 0xC8, 0x83, 0xC0, 0x01, 0x0F, 0xB7, 0xD0, 0xC6, 0x44, 0x0C, 0x08, 0x00, 0x66, 0x8B, 0x8C, 0x24, 0x2C, 0x05, 0x00, 0x00, 0x66, 0x89, 0x4C, 0x14, 0x08, 0x83, 0xC0, 0x02, 0x8D, 0x50, 0xFD, 0x0F, 0xB7, 0xC0, 0x50, 0x8D, 0x4C, 0x24, 0x0C, 0x51, 0x66, 0x89, 0x54, 0x24, 0x11, 0xE8, 0xA1, 0x31, 0x34, 0x00, 0x83, 0xC4, 0x08, 0xC6, 0x05, 0x96, 0x6D, 0x52, 0x02, 0x00, 0x8B, 0x8C, 0x24, 0x24, 0x05, 0x00, 0x00, 0x5F, 0x33, 0xCC, 0xE8, 0x97, 0x4A, 0x7C, 0x00, 0x81, 0xC4, 0x24, 0x05, 0x00, 0x00, 0xC3];
+const B_BF3E50: [u8; 28] = [0x56, 0x8B, 0xF1, 0x8D, 0x86, 0xAC, 0x00, 0x00, 0x00, 0x50, 0xFF, 0x15, 0xA4, 0x80, 0xDB, 0x00, 0x8B, 0x4C, 0x24, 0x08, 0x89, 0x4C, 0x86, 0x28, 0x5E, 0xC2, 0x04, 0x00];
+const B_794060: [u8; 125] = [0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0xA1, 0xB8, 0xA1, 0x52, 0x02, 0x6A, 0x00, 0x6A, 0x00, 0x6A, 0x00, 0x68, 0x74, 0xE4, 0xE1, 0x00, 0xE8, 0x65, 0xC1, 0x54, 0x00, 0x83, 0xC4, 0x10, 0x85, 0xC0, 0x74, 0x57, 0x8B, 0x0D, 0x30, 0x85, 0x52, 0x02, 0xDB, 0x45, 0x08, 0x89, 0x48, 0x14, 0x8B, 0x48, 0x04, 0x8B, 0x51, 0x08, 0xDD, 0x5A, 0x08, 0xC7, 0x02, 0x03, 0x00, 0x00, 0x00, 0x83, 0x41, 0x08, 0x10, 0xDB, 0x45, 0x0C, 0x83, 0x40, 0x1C, 0x01, 0x8B, 0x48, 0x04, 0x8B, 0x51, 0x08, 0xDD, 0x5A, 0x08, 0xC7, 0x02, 0x03, 0x00, 0x00, 0x00, 0x83, 0x41, 0x08, 0x10, 0xD9, 0x45, 0x10, 0x83, 0x40, 0x1C, 0x01, 0x8B, 0x48, 0x04, 0x8B, 0x51, 0x08, 0xDD, 0x5A, 0x08, 0xC7, 0x02, 0x03, 0x00, 0x00, 0x00, 0x83, 0x41, 0x08, 0x10, 0x83, 0x40, 0x1C, 0x01, 0x8B, 0xE5, 0x5D, 0xC3];
+const B_C1CE20: [u8; 72] = [0x8B, 0x44, 0x24, 0x04, 0x85, 0xC0, 0x75, 0x03, 0xC2, 0x04, 0x00, 0x56, 0x8B, 0x71, 0x4C, 0x57, 0x8B, 0x79, 0x38, 0x2B, 0xC7, 0x33, 0xD2, 0xF7, 0xF6, 0x3B, 0x41, 0x50, 0x73, 0x18, 0x8B, 0xCE, 0x0F, 0xAF, 0xC8, 0x8B, 0x04, 0x39, 0x03, 0xCF, 0x0F, 0xAF, 0xC6, 0x2B, 0x41, 0x04, 0x5F, 0x83, 0xE8, 0x08, 0x5E, 0xC2, 0x04, 0x00, 0x33, 0xC9, 0x8B, 0x01, 0x0F, 0xAF, 0xC6, 0x2B, 0x41, 0x04, 0x5F, 0x83, 0xE8, 0x08, 0x5E, 0xC2, 0x04, 0x00];
+const B_C1CF50: [u8; 175] = [0x8B, 0x44, 0x24, 0x04, 0x85, 0xC0, 0x0F, 0x84, 0xA0, 0x00, 0x00, 0x00, 0x56, 0x8B, 0x71, 0x4C, 0x57, 0x8B, 0x79, 0x38, 0x2B, 0xC7, 0x33, 0xD2, 0xF7, 0xF6, 0x3B, 0x41, 0x50, 0x73, 0x07, 0x0F, 0xAF, 0xF0, 0x03, 0xF7, 0xEB, 0x02, 0x33, 0xF6, 0x8B, 0x16, 0x29, 0x51, 0x44, 0x53, 0x8B, 0x59, 0x54, 0x55, 0x8B, 0xEB, 0x3B, 0x69, 0x50, 0x73, 0x16, 0x8B, 0x51, 0x4C, 0x0F, 0xAF, 0xD5, 0x03, 0x51, 0x38, 0x74, 0x0D, 0x8B, 0x7A, 0x04, 0x3B, 0xC7, 0x72, 0x06, 0x8B, 0xEF, 0xEB, 0xE5, 0x33, 0xD2, 0x3B, 0xC5, 0x73, 0x08, 0x89, 0x5E, 0x04, 0x89, 0x41, 0x54, 0xEB, 0x09, 0x8B, 0x7A, 0x04, 0x89, 0x7E, 0x04, 0x89, 0x42, 0x04, 0x8B, 0x3E, 0x8B, 0x5E, 0x04, 0x03, 0xF8, 0x3B, 0xFB, 0x75, 0x1E, 0x3B, 0x59, 0x50, 0x73, 0x0B, 0x8B, 0x79, 0x4C, 0x0F, 0xAF, 0xFB, 0x03, 0x79, 0x38, 0xEB, 0x02, 0x33, 0xFF, 0x8B, 0x0F, 0x03, 0x0E, 0x89, 0x0E, 0x8B, 0x4F, 0x04, 0x89, 0x4E, 0x04, 0x85, 0xD2, 0x74, 0x15, 0x8B, 0x0A, 0x8D, 0x3C, 0x29, 0x3B, 0xF8, 0x75, 0x0C, 0x8B, 0x06, 0x03, 0xC1, 0x89, 0x02, 0x8B, 0x4E, 0x04, 0x89, 0x4A, 0x04, 0x5D, 0x5B, 0x5F, 0x5E, 0xC2, 0x04, 0x00];
+const B_40B820: [u8; 29] = [0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x08, 0xD9, 0x45, 0x08, 0xE8, 0x7F, 0x4A, 0x99, 0x00, 0xD9, 0x5C, 0x24, 0x04, 0xD9, 0x44, 0x24, 0x04, 0x8B, 0xE5, 0x5D, 0xC3];
+const B_40EA20: [u8; 29] = [0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x08, 0xD9, 0x45, 0x08, 0xE8, 0x9F, 0x1A, 0x89, 0x00, 0xD9, 0x5C, 0x24, 0x04, 0xD9, 0x44, 0x24, 0x04, 0x8B, 0xE5, 0x5D, 0xC3];
+const B_4F1AC0: [u8; 29] = [0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x08, 0xD9, 0x45, 0x08, 0xE8, 0x7F, 0xEA, 0x8A, 0x00, 0xD9, 0x5C, 0x24, 0x04, 0xD9, 0x44, 0x24, 0x04, 0x8B, 0xE5, 0x5D, 0xC3];
+
+struct Port {
+    name: &'static str,
+    addr: usize,
+    body: &'static [u8],
+    thunk: extern "C" fn(),
+}
+
+static PORTS: [Port; COUNT] = [
+    Port { name: "script_vehicle::vf12", addr: 0x00A6ED00, body: &B_A6ED00, thunk: t_a6ed00 },
+    Port { name: "script_vehicle::vf6", addr: 0x00A6F590, body: &B_A6F590, thunk: t_a6f590 },
+    Port { name: "fober_lock_free_queue::vf3", addr: 0x00A74F30, body: &B_A74F30, thunk: t_a74f30 },
+    Port { name: "vehicle_light_manager::vf17", addr: 0x00AD4DB0, body: &B_AD4DB0, thunk: t_ad4db0 },
+    Port { name: "vehicle_light_manager::vf18", addr: 0x00AD4DD0, body: &B_AD4DD0, thunk: t_ad4dd0 },
+    Port { name: "vehicle_light_manager::vf20", addr: 0x00AD4E20, body: &B_AD4E20, thunk: t_ad4e20 },
+    Port { name: "vehicle_turn_signal_manager::vf21", addr: 0x00AD5E30, body: &B_AD5E30, thunk: t_ad5e30 },
+    Port { name: "NeverCollideFilter::vf1_at8", addr: 0x00BA9B60, body: &B_BA9B60, thunk: t_ba9b60 },
+    Port { name: "NeverCollideFilter::vf1_atc", addr: 0x00BA9B70, body: &B_BA9B70, thunk: t_ba9b70 },
+    Port { name: "NeverCollideFilter::vf3_at8", addr: 0x00BA9B80, body: &B_BA9B80, thunk: t_ba9b80 },
+    Port { name: "NeverCollideFilter::vf0_at10", addr: 0x00BA9B90, body: &B_BA9B90, thunk: t_ba9b90 },
+    Port { name: "NeverCollideFilter::vf1_at14", addr: 0x00BA9BA0, body: &B_BA9BA0, thunk: t_ba9ba0 },
+    Port { name: "Clear1nTracksFilter::vf1_at8", addr: 0x00BA9C60, body: &B_BA9C60, thunk: t_ba9c60 },
+    Port { name: "Clear1nTracksFilter::vf0_at10", addr: 0x00BA9D30, body: &B_BA9D30, thunk: t_ba9d30 },
+    Port { name: "Clear1nTracksFilter::vf1_at14", addr: 0x00BA9D40, body: &B_BA9D40, thunk: t_ba9d40 },
+    Port { name: "NeverCollideFilter::vf3_at10", addr: 0x00BA9E70, body: &B_BA9E70, thunk: t_ba9e70 },
+    Port { name: "Clear1nTracksFilter::vf3_atc", addr: 0x00BA9E90, body: &B_BA9E90, thunk: t_ba9e90 },
+    Port { name: "Clear1nTracksFilter::vf1_at10", addr: 0x00BA9EB0, body: &B_BA9EB0, thunk: t_ba9eb0 },
+    Port { name: "Clear1nTracksFilter::vf3_at10", addr: 0x00BA9EC0, body: &B_BA9EC0, thunk: t_ba9ec0 },
+    Port { name: "NeverCollideFilter::vf0_at8", addr: 0x00BA9ED0, body: &B_BA9ED0, thunk: t_ba9ed0 },
+    Port { name: "NeverCollideFilter::vf3_atc", addr: 0x00BA9EE0, body: &B_BA9EE0, thunk: t_ba9ee0 },
+    Port { name: "NeverCollideFilter::vf1_at10", addr: 0x00BA9EF0, body: &B_BA9EF0, thunk: t_ba9ef0 },
+    Port { name: "vint_object_factory_imp::vf5", addr: 0x00B9CCD0, body: &B_B9CCD0, thunk: t_b9ccd0 },
+    Port { name: "vint_object_factory_imp::vf5_2", addr: 0x00B9D5D0, body: &B_B9D5D0, thunk: t_b9d5d0 },
+    Port { name: "vint_object_factory_imp::vf5_3", addr: 0x00BA0200, body: &B_BA0200, thunk: t_ba0200 },
+    Port { name: "vint_object_factory_imp::vf5_4", addr: 0x00BA1720, body: &B_BA1720, thunk: t_ba1720 },
+    Port { name: "vint_object_factory_imp::vf5_5", addr: 0x00BA2640, body: &B_BA2640, thunk: t_ba2640 },
+    Port { name: "vint_object_factory_imp::vf5_6", addr: 0x00BA45C0, body: &B_BA45C0, thunk: t_ba45c0 },
+    Port { name: "vint_object_factory_imp::vf5_7", addr: 0x00BA4B90, body: &B_BA4B90, thunk: t_ba4b90 },
+    Port { name: "vint_object_factory_imp::vf5_8", addr: 0x00BA5390, body: &B_BA5390, thunk: t_ba5390 },
+    Port { name: "vint_object_factory_imp::vf5_9", addr: 0x00BA60B0, body: &B_BA60B0, thunk: t_ba60b0 },
+    Port { name: "vint_object_factory_imp::vf5_10", addr: 0x00BA6880, body: &B_BA6880, thunk: t_ba6880 },
+    Port { name: "vint_object_factory_imp::vf5_11", addr: 0x00BA6F60, body: &B_BA6F60, thunk: t_ba6f60 },
+    Port { name: "vint_callback_native::vf1", addr: 0x00BA0A40, body: &B_BA0A40, thunk: t_ba0a40 },
+    Port { name: "vint_callback_native::vf6", addr: 0x00BA0A70, body: &B_BA0A70, thunk: t_ba0a70 },
+    Port { name: "vint_element_text::vf8", addr: 0x00BA2860, body: &B_BA2860, thunk: t_ba2860 },
+    Port { name: "vint_element_text::vf9", addr: 0x00BA2880, body: &B_BA2880, thunk: t_ba2880 },
+    Port { name: "vint_element_text::vf76", addr: 0x00BA3C10, body: &B_BA3C10, thunk: t_ba3c10 },
+    Port { name: "vint_element_text::vf77", addr: 0x00BA3C50, body: &B_BA3C50, thunk: t_ba3c50 },
+    Port { name: "mempool::vf21", addr: 0x00BF4AA0, body: &B_BF4AA0, thunk: t_bf4aa0 },
+    Port { name: "mempool::vf23", addr: 0x00BF4B20, body: &B_BF4B20, thunk: t_bf4b20 },
+    Port { name: "static_mempool_base::vf9", addr: 0x00C00F20, body: &B_C00F20, thunk: t_c00f20 },
+    Port { name: "async_mempool::vf20", addr: 0x00C0BDA0, body: &B_C0BDA0, thunk: t_c0bda0 },
+    Port { name: "split_page_mempool::vf23", addr: 0x00C16710, body: &B_C16710, thunk: t_c16710 },
+    Port { name: "split_page_mempool::vf24", addr: 0x00C16720, body: &B_C16720, thunk: t_c16720 },
+    Port { name: "split_page_mempool::vf26", addr: 0x00C16EA0, body: &B_C16EA0, thunk: t_c16ea0 },
+    Port { name: "split_page_mempool::vf25", addr: 0x00C16ED0, body: &B_C16ED0, thunk: t_c16ed0 },
+    Port { name: "async_virtual_mempool::vf24", addr: 0x00C17D20, body: &B_C17D20, thunk: t_c17d20 },
+    Port { name: "image_writer::vf5", addr: 0x00C20EB0, body: &B_C20EB0, thunk: t_c20eb0 },
+    Port { name: "image_writer::vf6", addr: 0x00C20ED0, body: &B_C20ED0, thunk: t_c20ed0 },
+    Port { name: "image_writer::vf0", addr: 0x00C1DEC0, body: &B_C1DEC0, thunk: t_c1dec0 },
+    Port { name: "bitmap_writer::vf0", addr: 0x00C1DE40, body: &B_C1DE40, thunk: t_c1de40 },
+    Port { name: "virtual_mempool::vf22", addr: 0x00BFC830, body: &B_BFC830, thunk: t_bfc830 },
+    Port { name: "virtual_mempool::vf23", addr: 0x00BFC850, body: &B_BFC850, thunk: t_bfc850 },
+    Port { name: "vint_element_group::vf0", addr: 0x00B9CD20, body: &B_B9CD20, thunk: t_b9cd20 },
+    Port { name: "vint_object_animation::vf0", addr: 0x00B9D620, body: &B_B9D620, thunk: t_b9d620 },
+    Port { name: "vint_element_point::vf0", addr: 0x00BA4BE0, body: &B_BA4BE0, thunk: t_ba4be0 },
+    Port { name: "vint_element_clip::vf0", addr: 0x00BA53E0, body: &B_BA53E0, thunk: t_ba53e0 },
+    Port { name: "vint_element_sr2_map::vf0", addr: 0x00BA68D0, body: &B_BA68D0, thunk: t_ba68d0 },
+    Port { name: "vint_element_text::vf0", addr: 0x00BA4610, body: &B_BA4610, thunk: t_ba4610 },
+    Port { name: "vint_element_bitmap_circle::vf0", addr: 0x00BA6100, body: &B_BA6100, thunk: t_ba6100 },
+    Port { name: "human_npc_field_1178_set", addr: 0x00963580, body: &B_963580, thunk: t_963580 },
+    Port { name: "human_action_flag_bit2", addr: 0x0096D880, body: &B_96D880, thunk: t_96d880 },
+    Port { name: "human_in_attachment_table", addr: 0x0098E270, body: &B_98E270, thunk: t_98e270 },
+    Port { name: "human_owned_locally", addr: 0x00806720, body: &B_806720, thunk: t_806720 },
+    Port { name: "human_ptr_is_player_human", addr: 0x00926600, body: &B_926600, thunk: t_926600 },
+    Port { name: "object_net_record_from_handle", addr: 0x00804F20, body: &B_804F20, thunk: t_804f20 },
+    Port { name: "object_flag80_bit4_or_not_bit5", addr: 0x00962F50, body: &B_962F50, thunk: t_962f50 },
+    Port { name: "object_is_player_human", addr: 0x00963540, body: &B_963540, thunk: t_963540 },
+    Port { name: "object_flag_c0_bit10_set", addr: 0x0098E250, body: &B_98E250, thunk: t_98e250 },
+    Port { name: "hdd_list_contains", addr: 0x00A73110, body: &B_A73110, thunk: t_a73110 },
+    Port { name: "vehicle_seat_occupant", addr: 0x00960D60, body: &B_960D60, thunk: t_960d60 },
+    Port { name: "vehicle_velocity_by_handle", addr: 0x00AA6A50, body: &B_AA6A50, thunk: t_aa6a50 },
+    Port { name: "timer_set", addr: 0x00BDD100, body: &B_BDD100, thunk: t_bdd100 },
+    Port { name: "timer_elapsed", addr: 0x00BDD230, body: &B_BDD230, thunk: t_bdd230 },
+    Port { name: "timer_remaining", addr: 0x00BDD260, body: &B_BDD260, thunk: t_bdd260 },
+    Port { name: "cutscene_blocking", addr: 0x006C6D20, body: &B_6C6D20, thunk: t_6c6d20 },
+    Port { name: "cutscene_in_progress", addr: 0x006C6D90, body: &B_6C6D90, thunk: t_6c6d90 },
+    Port { name: "cutscene_object_is_cutscene_character", addr: 0x006C6E80, body: &B_6C6E80, thunk: t_6c6e80 },
+    Port { name: "cutscene_find", addr: 0x006C39D0, body: &B_6C39D0, thunk: t_6c39d0 },
+    Port { name: "weather_find_index", addr: 0x004DEE30, body: &B_4DEE30, thunk: t_4dee30 },
+    Port { name: "weapon_info_find_by_name", addr: 0x00B716E0, body: &B_B716E0, thunk: t_b716e0 },
+    Port { name: "pcu_item_find_variant_by_name", addr: 0x007C1B80, body: &B_7C1B80, thunk: t_7c1b80 },
+    Port { name: "pcu_item_find_material_by_name", addr: 0x007C1C00, body: &B_7C1C00, thunk: t_7c1c00 },
+    Port { name: "weapon_list_find_by_info", addr: 0x0055A710, body: &B_55A710, thunk: t_55a710 },
+    Port { name: "xml_find_child", addr: 0x00BFBEE0, body: &B_BFBEE0, thunk: t_bfbee0 },
+    Port { name: "customization_table_find_index", addr: 0x006DE7E0, body: &B_6DE7E0, thunk: t_6de7e0 },
+    Port { name: "vint_datagroup_init", addr: 0x00B93B00, body: &B_B93B00, thunk: t_b93b00 },
+    Port { name: "string_crc32_lower", addr: 0x00BDC9B0, body: &B_BDC9B0, thunk: t_bdc9b0 },
+    Port { name: "vint_input_unsubscribe_now", addr: 0x00B99620, body: &B_B99620, thunk: t_b99620 },
+    Port { name: "gfx_cmd_set_vertex_declaration", addr: 0x00D21450, body: &B_D21450, thunk: t_d21450 },
+    Port { name: "gfx_cmd_set_ps_constants_unchecked", addr: 0x00D21520, body: &B_D21520, thunk: t_d21520 },
+    Port { name: "gfx_cmd_set_ps_constants", addr: 0x00D21560, body: &B_D21560, thunk: t_d21560 },
+    Port { name: "gfx_cmd_set_vs_constants", addr: 0x00D215E0, body: &B_D215E0, thunk: t_d215e0 },
+    Port { name: "gfx_prim_vertex_count", addr: 0x00CF5900, body: &B_CF5900, thunk: t_cf5900 },
+    Port { name: "gfx_device_release", addr: 0x00CFBBC0, body: &B_CFBBC0, thunk: t_cfbbc0 },
+    Port { name: "Clear1nTracksFilter::vf1_atc", addr: 0x00BA9C70, body: &B_BA9C70, thunk: t_ba9c70 },
+    Port { name: "Clear1nTracksFilter::vf3_at8", addr: 0x00BA9CC0, body: &B_BA9CC0, thunk: t_ba9cc0 },
+    Port { name: "NearestHitCollector::vf0", addr: 0x00BC4550, body: &B_BC4550, thunk: t_bc4550 },
+    Port { name: "vint_callback_lua::vf4", addr: 0x00B8DC40, body: &B_B8DC40, thunk: t_b8dc40 },
+    Port { name: "human_entering_vehicle", addr: 0x009B9030, body: &B_9B9030, thunk: t_9b9030 },
+    Port { name: "file_exists", addr: 0x00A7D750, body: &B_A7D750, thunk: t_a7d750 },
+    Port { name: "object_template_find", addr: 0x00931060, body: &B_931060, thunk: t_931060 },
+    Port { name: "lightset_find_by_name", addr: 0x004C8B30, body: &B_4C8B30, thunk: t_4c8b30 },
+    Port { name: "path_strip_extension", addr: 0x00BFF8E0, body: &B_BFF8E0, thunk: t_bff8e0 },
+    Port { name: "vehicle_info_parse_watercraft_defaults", addr: 0x00AE6510, body: &B_AE6510, thunk: t_ae6510 },
+    Port { name: "input_default_key_bindings", addr: 0x00C12090, body: &B_C12090, thunk: t_c12090 },
+    Port { name: "fabsf_wrapper", addr: 0x0049EE60, body: &B_49EE60, thunk: t_49ee60 },
+    Port { name: "vehicle_light_manager::vf4", addr: 0x00AD5090, body: &B_AD5090, thunk: t_ad5090 },
+    Port { name: "vehicle_light_manager::vf9", addr: 0x00AD56F0, body: &B_AD56F0, thunk: t_ad56f0 },
+    Port { name: "tod_zone_hdr_params_blend", addr: 0x004B4CE0, body: &B_4B4CE0, thunk: t_4b4ce0 },
+    Port { name: "page_mempool::vf24", addr: 0x00C1D050, body: &B_C1D050, thunk: t_c1d050 },
+    Port { name: "human_effective_leader", addr: 0x0098E7C0, body: &B_98E7C0, thunk: t_98e7c0 },
+    Port { name: "human_in_vehicle", addr: 0x009B8C50, body: &B_9B8C50, thunk: t_9b8c50 },
+    Port { name: "weapon_info_is_firearm", addr: 0x00B72800, body: &B_B72800, thunk: t_b72800 },
+    Port { name: "float_near_equal", addr: 0x00BF0E00, body: &B_BF0E00, thunk: t_bf0e00 },
+    Port { name: "vec3_in_range_check", addr: 0x00BDDA80, body: &B_BDDA80, thunk: t_bdda80 },
+    Port { name: "skybox_setup_for_chunks", addr: 0x004D6330, body: &B_4D6330, thunk: t_4d6330 },
+    Port { name: "cutscene_local_skip_request", addr: 0x006C43F0, body: &B_6C43F0, thunk: t_6c43f0 },
+    Port { name: "stat_award_check", addr: 0x006B3B30, body: &B_6B3B30, thunk: t_6b3b30 },
+    Port { name: "gfx_cmd_draw", addr: 0x00D21740, body: &B_D21740, thunk: t_d21740 },
+    Port { name: "bitmap_writer::vf2", addr: 0x00C1E0D0, body: &B_C1E0D0, thunk: t_c1e0d0 },
+    Port { name: "net_conn_set_state_broadcast", addr: 0x007F8BA0, body: &B_7F8BA0, thunk: t_7f8ba0 },
+    Port { name: "cutscene_net_send_play", addr: 0x004D1510, body: &B_4D1510, thunk: t_4d1510 },
+    Port { name: "scheduling_trigger::vf2", addr: 0x00BF3E50, body: &B_BF3E50, thunk: t_bf3e50 },
+    Port { name: "hud_element_fade", addr: 0x00794060, body: &B_794060, thunk: t_794060 },
+    Port { name: "page_mempool::vf21", addr: 0x00C1CE20, body: &B_C1CE20, thunk: t_c1ce20 },
+    Port { name: "page_mempool::vf23", addr: 0x00C1CF50, body: &B_C1CF50, thunk: t_c1cf50 },
+    Port { name: "cosf_wrapper", addr: 0x0040B820, body: &B_40B820, thunk: t_40b820 },
+    Port { name: "sqrtf_wrapper", addr: 0x0040EA20, body: &B_40EA20, thunk: t_40ea20 },
+    Port { name: "asinf_wrapper", addr: 0x004F1AC0, body: &B_4F1AC0, thunk: t_4f1ac0 },
+];
+
 /// Install this module's replacements (called from hooks::install_all).
-pub fn install() {}
+pub fn install() {
+    let mut ok = 0;
+    for p in PORTS.iter() {
+        if replace_pinned(p.name, p.addr, p.body, p.thunk as usize) {
+            ok += 1;
+        }
+    }
+    log(&format!("port_p8: replaced {ok}/{COUNT} with Rust"));
+}
 
 /// Per-function call counts for the periodic log.
 pub fn summary() -> String {
-    String::new()
+    let parts: Vec<String> = PORTS
+        .iter()
+        .zip(CNT.iter())
+        .filter_map(|(p, c)| {
+            let n = c.load(Ordering::Relaxed);
+            (n > 0).then(|| format!("{} {n}", p.name))
+        })
+        .collect();
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!("port_p8: {}", parts.join(", "))
 }

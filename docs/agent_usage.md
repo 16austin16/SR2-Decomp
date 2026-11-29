@@ -191,3 +191,68 @@ suggested). Sonnet gets about 5 times more done per agent and finds more judge w
 stopped at the 5-hour reset and its 58 ports were judged afterwards (all PASS or INCONCLUSIVE). Including s5,
 Sonnet's ports per 1% of the window come to about 9 (201 ports for at least 22%), so Haiku's cost advantage per port
 is somewhere between 1.7 and 2.3 times.
+
+### 2026-11-28: round 10, 8 Sonnet porting agents + 2 Sonnet naming agents
+
+No other sessions were active. Plan: 8 porting agents to land near 75% of the 5-hour window. The user added a
+second naming pass during the round.
+
+| | 5-hour | Weekly |
+|---|---:|---:|
+| Before | 12% | 28% |
+| After both naming passes (porting running) | 37% | 31% |
+| After the last porting agent | 58% | 34% |
+
+| Agent | Tokens | Accepted | Removed |
+|---|---:|---:|---:|
+| p1 (script bindings) | 488k | 176 (156 PASS + 20 INC) | 4 |
+| p2 (script bindings) | 455k | 123 (94 PASS + 29 INC) | 6 |
+| p3 (script bindings) | 331k | 113 (104 PASS + 9 INC) | 0 |
+| p4 (activity / objective classes) | 328k | 97 (83 PASS + 14 INC) | 3 (+3 zero-clean dropped) |
+| p5 (diversion / complication classes) | 457k | 145 (133 PASS + 12 INC) | 2 |
+| p6 (compressors, multi-session) | 469k | 151 (138 PASS + 13 INC) | 5 |
+| p7 (mp / mayhem / script objects) | 512k | 159 (129 PASS + 30 INC) | 7 |
+| p8 (render, mempools, vint, misc) | 455k | 131 (104 PASS + 27 INC) | 9 |
+| **Porting total** | **3.50M** | **1,095** | 36 |
+| naming doc 63 | 387k | 301 names | |
+| naming doc 64 | 330k | 222 names | |
+
+**Result: 46% of the 5-hour window and 6% of the week for 1,095 ports and 523 names.** Counting the naming
+passes at about 10% (from the 12% -> 37% reading, which also had about 15 minutes of porting), the porting cost
+about 36%: **about 30 ports per 1% of the window, about 4.5% per porting agent**, three times better than round 9
+(about 9 per 1%). The lists were longer (about 180 rows each) and dominated by short script bindings and vtable
+methods, so agents spent their context on porting rather than reading. Long lists of very small functions are the cheapest work per port.
+
+For the next round: 8 Sonnet agents on such lists use about 36% of the window, so about 14 would reach 75%.
+
+## Round 11 (2026-11-28): 8 porting agents, Sonnet, on uncommitted round 10
+
+Lists: 1,373 named, unported functions of 16-300 bytes (about 172 per agent), mostly class methods, then net,
+render, AI, vehicle, physics and script code. The rows round-10 agents were given and skipped were left out.
+
+| Reading | 5-hour | Weekly |
+|---|---:|---:|
+| Before | 1% | 36% |
+| After the last agent | 49% | 42% |
+
+| Agent | Tokens | Installed by the agent | Removed or held by the agent |
+|---|---:|---:|---:|
+| q1 (AI orders, lookups, activities, diversions) | 570k | 77 (76 PASS + 1 INC) | 0 |
+| q2 (fuzz crimes, diversions, widgets, havok filters) | 512k | 94 (91 PASS + 3 INC) | 7 (indirect pop) |
+| q3 (allocator inits, compressors, multi-session) | 497k | 87 (85 PASS + 2 INC) | 7 held (indirect pop) |
+| q4 (dtors, allocator inits, vint setters, mempools) | 490k | 87 (77 PASS + 10 INC) | 1 |
+| q5 (math, human, effects, missions, data) | 444k | 98 (98 PASS) | 0 (+19 already ported elsewhere) |
+| q6 (net handlers, object helpers, physics) | 285k | 53 (53 PASS) | 0 |
+| q7 (render tables, unlockables, tod, luafn) | 323k | 38 (38 PASS) | 0 |
+| q8 (vehicle/weapon/world, vint, luafn) | 648k | 117 (116 PASS + 1 INC) | 2 |
+| **Total** | **3.77M** | **651** | |
+
+**Result: 48% of the 5-hour window and 6% of the week for 651 ports: about 13.5 ports per 1%, about 6% per
+agent.** Half the rate of round 10: the lists had larger functions (up to 300 bytes) and fewer one-line
+bindings, and agents spent effort on x87 status words, stack cookies and framed thunks. Several agents also lost
+time to the shared tree not building while other agents' files were mid-edit; each ended up building from a
+scratch copy.
+
+Coordinator follow-up: 9 ports duplicated replacements already in older modules (port_s1/s4/s5/s6) and were
+removed; the judge's pop-count guess at indirect calls now skips saved registers that are rewritten before the
+call, which turned several held allocator inits into PASS.

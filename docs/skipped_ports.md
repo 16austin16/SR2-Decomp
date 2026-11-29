@@ -84,3 +84,54 @@ lifter at scratchpad/fix/fix_ai/lift.py). They pass the strict judge and the 202
 one-statement-per-instruction translations. The hand versions are still in the file, bypassed by
 `lifted::thunk_for`. To do: hand-rewrite them with the judge as referee, then delete `mod lifted`.
 
+## Round 10 (2026-11-28, port_p1-p8): removed after a judge FAIL or skipped
+
+Most removals are judge limits on functions with several indirect calls (the stub's pop count is wrong, so the
+original faults while the port runs on). They are probably good ports that need callees.toml pop overrides.
+
+| Function(s) | Reason |
+|---|---|
+| 0x7DDE10, 0x7EE410 (p1) | FAIL in one fixed random world, cause not found |
+| 0x7EF170, 0x752CF0 (p1) | original faults inside the judge stub region (judge artifact) |
+| 0x7EF5E0, 0x89D910, 0x7B8FA0 (p1) | nested stack buffers / out-structs of unknown size |
+| 0xA31460 hud_timer_pause, 0xA31800 hud_x_of_y_set_value (p2) | memory diff, cause not found |
+| 0xA37570 item_hide, 0xA375D0 item_show, 0xA335B0, 0xA33B30 (p2) | judge stub stack imbalance around a virtual call |
+| 0xA2A400, 0xA2C680, 0xA30CA0, 0xA30D50, 0xA33640, 0xA39560, 0xA34900 (p2) | 0x520-byte message buffers; pointers to locals through the Lua optional-arg helpers |
+| vehicle_show, vehicle_get_driver, searchlight_*, persona_override_character_stop_all, group_give_to_client, wander_stop, set_cower_flee_mode (p3) | virtual calls the judge cannot stub |
+| vehicle_detonate, vehicle_door_open, drug_*, customization_item_revert, prison_blackout_*, waiting_for_player_dialog (p3) | stack structs / x87 argument blocks |
+| shop_unlock_all, vint_object_parent / first_child / next_sibling (p3) | unbounded loops on random worlds |
+| 0x585200, 0x5851B0 gang_fight_objective vf4 / vf3 (p4) | wild table index, verdict flips between runs |
+| 0x5C7CC0 (p4) | original faults (stub stack imbalance) |
+| 0x5D13A0, 0x577130, 0x54B560 (p4) | zero clean judge cases |
+| 0x5211C0, 0x53DCB0, 0x567070 (p4) | tail jump through unknown slot; no-return path; ST0-only return |
+| 0x66DAE0 complication::vf12, 0x601B60 combat_trick::vf1 (p5) | judge pop-count artifact; code saved in scratchpad/r10/p5/skipped_judge_artifact.txt |
+| 0x811CA0, 0x811AA0, 0x84E2C0, 0x859570, 0x859AF0, 0x7FE360, 0x7FE570, 0x7FE4C0, 0x811180, 0x8111C0, 0x8599D0, 0x8614F0, 0x862290, 0x811EC0 (p6) | import thunk / second vtable call pop counts |
+| 0x6FDCA0 MyAction::vf3 (p6) | SSE aligned buffers, stack cookie, ESI-implicit callee |
+| 0x879AD0, 0x879D10, 0x87A110, 0xA59C90, 0xA59D20 (p7) | judge stub stack imbalance (several indirect calls) |
+| 0x89A330 custom_match_tags::vf1 (p7) | ECX mismatch, cause not found |
+| 0xA642F0 script_respawn::vf3 (p7) | the judge hung |
+| 0x8B4E70 mayhem_participant::vf2 (p7) | two stacked ST0-returning callees |
+| 0xAD5100, 0xC00E80, 0xBF4A60, 0x4CAEF0, 0x4CB2E0, 0x6D6A30, 0x6D6AC0, 0xB85A50 (p8) | judge indirect-pop heuristic; needed pops: AD5100 call@AD5112 pops 8; C00E80 slots 0xC/0x18/0x1C; BF4A60 8 then 0x14; 4CAEF0/4CB2E0 import pops 4; 6D6A30/6D6AC0 vcall pops 8; B85A50 import via EBP pops 4 |
+| 0xA74F50 (p8) | flaky: one FAIL in about 6 runs |
+| vehicle_light_manager::vf16, human_set_look_at_point, distant_vehicle_light_fade_step (p8) | `fnstsw ax` leaves the live FPU status in EAX |
+| C++ standard library vtable methods (about 55, p4); CRT undname nodes (p8) | library code |
+
+**Excluded after the coordinator re-judge** (portlib EXCLUDED; the agents had them as PASS / INC): 0x7EE790 luafn_send_mp_lobby_player_invite (memory), 0x8C55B0 mp_bh_activity_trafficking_host_instance::vf6 (calls), 0x96D880 human_action_flag_bit2 (regs). Re-judge of all 1,095: 945 PASS, 147 INCONCLUSIVE, 3 FAIL.
+
+**Weakest INCONCLUSIVE ports of round 10** (0 to 6 clean judge cases; first suspects if the play test breaks):
+p1 0x7CAB40 0x7EECC0 0x7EF8A0 0x89D9C0 0x7D2520 0x7EC910; p2 virtual-call paths 0xA32D30 0xA36440 0xA37A00 0xA37DA0
+0xA37EB0 0xA33800 0xA35810; p5 0x601EF0 0x602B80; p6 tail-jump vf3 0x7FE830 0x8595C0 0x859B60; p7 0x8CE420 0x8D1070
+0x8D18E0 0x8D18F0 0xA6C0F0; p8 0xD21450 0xD21520 0xD215E0 0xD21740 0xBA9C70 0xBA9CC0.
+
+## Round 11 (2026-11-28, port_q1-q8)
+
+Excluded in portlib (FAIL on the coordinator re-judge): 0x5C7A10, 0x5C80A0, 0x5C8260, 0x5CB0E0, 0x5D2D80 (fuzz
+crimes: one-sided fault at an indirect call), 0x6AFDA0 / 0x850940 allocator init_6 / init_33 (fault),
+0xA67D40 / 0xA95E80 / 0xADD580 allocator init_75 / 78 / 84 (ECX left on the element-init path).
+Removed by agents: 0x68A500 game_clock_day_night_factor (fnstsw leaves live x87 status in EAX), 0xA439C0
+luafn_set_attack_enemies_flag, vint_object_base::destroy.
+Duplicates of older ports, removed: 0x53ED30, 0x5C7EC0, 0x5CDE70, 0x609960, 0x6111F0, 0x70BCE0, 0x8799E0,
+0x879A40, 0xB92270 (and 19 in q5: the IDirect3DDevice9Lost wrappers 0xCF5180-0xCF5890, 0xCF60F0).
+Families skipped by the agents: stack-cookie frames, `and esp,-N` aligned frames, functions returning fnstsw /
+lahf status bits, long x87 compare loops, jump-table entry points, big xtbl loaders, cutscene and multi_*_text
+init code, functions under 5 bytes, MSVC STL stream classes.
