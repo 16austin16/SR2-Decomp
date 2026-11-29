@@ -522,11 +522,13 @@ impl Analyzer {
                         n.mnemonic() == Mnemonic::Add && n.op0_kind() == OpKind::Register && n.op0_register() == Register::ESP
                     });
                     if !cdecl {
-                        for p in instrs[..idx].iter().rev() {
+                        for (k, p) in instrs[..idx].iter().enumerate().rev() {
                             if p.flow_control() != FlowControl::Next {
                                 break;
                             }
                             match p.mnemonic() {
+                                // A register saved, not passed: the function writes it again before the call.
+                                Mnemonic::Push if p.op0_kind() == OpKind::Register && saved_then_written(&instrs[k + 1..idx], p.op0_register()) => {}
                                 Mnemonic::Push => pop += 4,
                                 Mnemonic::Pushad => pop += 32,
                                 _ => {
@@ -711,3 +713,28 @@ impl Analyzer {
 fn instr_touches_data(_f: &mut InstructionInfoFactory, i: &Instruction) -> bool {
     (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory) && i.memory_base() == Register::None && i.memory_index() == Register::None
 }
+
+/// Whether `reg` (pushed just before `after`) is written by one of `after` before it is pushed again: a push that
+/// saved the register rather than passing it as an argument.
+fn saved_then_written(after: &[Instruction], reg: Register) -> bool {
+    let full = reg.full_register32();
+    // Only the registers a function must preserve are saved this way; EAX / ECX / EDX are pushed as arguments
+    // and reused as scratch between pushes.
+    if !matches!(full, Register::EBX | Register::ESI | Register::EDI | Register::EBP) {
+        return false;
+    }
+    for i in after {
+        if i.mnemonic() == Mnemonic::Push && i.op0_kind() == OpKind::Register && i.op0_register().full_register32() == full {
+            return false; // pushed again first: the argument, if anything, is this later push
+        }
+        let writes = i.op_count() > 0
+            && i.op0_kind() == OpKind::Register
+            && i.op0_register().full_register32() == full
+            && !matches!(i.mnemonic(), Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push);
+        if writes {
+            return true;
+        }
+    }
+    false
+}
+

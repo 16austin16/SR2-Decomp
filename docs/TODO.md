@@ -45,6 +45,8 @@ The work agreed for later, in rough priority order. Done items move to the commi
      - 32 INCONCLUSIVE: mostly low coverage where one-location steering cannot reach a path (multi-step
        conditions, loops over tables); weather_update, net_pool_find_by_id_c and mission_restart_from_checkpoint
        still never run clean.
+     - In `--all` runs a few ports flip between runs (0x694800, 0x6CB2E0, 0x713830 judged alone PASS or differ):
+       state leaks between ports in the same judge process. Find what is not reset.
      - luafn_is_signed_in (round 10): ECX after the cookie-check stub differs between the original and the port.
    - **More realistic random worlds**, to turn the ~265 INCONCLUSIVE ports into real verdicts. INCONCLUSIVE means
      that over 80% of the random cases crash on both sides before doing much, so most of the function goes untested.

@@ -37,6 +37,12 @@ Where things are:
 - (Round 10) Functions that keep locals at `sub esp, N` and leave a pointer to one in ECX / EDX / ESI: use a
   framed thunk (`sub esp, FRAME` before pushad, port_p6.rs `thunk_f!`) so the locals sit at the original's
   addresses. Without it such ports FAIL on registers.
+- (Round 11) A load the original makes but does not use on some path still faults: use `read_volatile`, or
+  the compiler drops it and the port runs on where the original crashed.
+- (Round 11) A cdecl callee without `ret N` / `add esp` sees the stack words above its arguments too (the
+  original's saved registers and leftover pushes); pass the same words.
+- (Round 11) The shared tree may not build while other agents are mid-edit: build from a scratch copy with
+  your file copied in.
 - (Round 10) After a callee, use the registers the callee left (the judge's stubs clobber them), not saved copies.
 - (Round 10) Indirect callees see the original's stack words above their arguments (saved registers, return
   address, caller args), and the judge compares several of them: rebuild them (port_p5.rs `frame()`, port_p7.rs
@@ -105,6 +111,8 @@ Where things are:
   - A call the port makes through a function pointer or vtable pops what the original's call at the same position
     popped (a helper that leaves the cleanup to the callee works as in the game).
   - Up to 4096 callee calls per run.
+  - The pop count of an indirect call no longer counts a saved EBX / ESI / EDI / EBP (pushed, then rewritten
+    before the call) as an argument.
   - A difference on a world where the original read or wrote memory outside the world (a computed address that
     lands in the judge's own heap) is not counted: the judge's memory changes between the two runs.
 - What it compares on every case: all general registers (ECX / EDX too), ESP, x87 depth and ST0, XMM0-7, the stack
@@ -115,7 +123,7 @@ Where things are:
 - To override a wrongly detected callee (stack size, float result, which registers it keeps), ask the coordinator; do not
   edit `callees.toml` yourself.
 - Judge source hash (SHA-256 of `crates/sr2-judge/src/*.rs`, `build.rs`, `callees.toml` and `crates/sr2-hook/src/registry.rs`):
-  `99a0132335447eca1df58d0084699fcfa6696596256935d0c76f407f0963890b`. If a run prints a different hash, stop and tell the coordinator.
+  `c8b76d4624055f932d184abd067ae6726fb4e4335844ae837bbd4a162c1b9d0a`. If a run prints a different hash, stop and tell the coordinator.
 
 ## Checks
 - Pure functions: a relocated-original shadow (detour::relocate) for the first 3000 calls, keeping the
