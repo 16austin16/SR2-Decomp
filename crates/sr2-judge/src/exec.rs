@@ -302,6 +302,9 @@ pub fn run(target: usize, w: &World, seed: u64) -> RunResult {
         }
         stubs::reset_run(seed);
         stubs::set_ret_overrides(&w.ret_ov);
+        stubs::set_stub_writes(&w.stub_wr);
+        stubs::set_ptr_ids(&w.ptr_ids);
+        stubs::set_stub_outs(&w.stub_out);
         for &(a, v) in &w.overlay {
             *(a as *mut u32) = v;
         }

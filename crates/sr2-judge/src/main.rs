@@ -37,6 +37,9 @@ fn usage() -> ! {
 }
 
 fn main() {
+    if std::env::var("SR2J_VEHALL").is_ok() {
+        sys::VEH_DBG.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if std::env::var("SR2J_NOTLS").is_ok() {
         exec::NO_TLS.store(true, std::sync::atomic::Ordering::Relaxed);
     }

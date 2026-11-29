@@ -111,6 +111,16 @@ Where things are:
   - A call the port makes through a function pointer or vtable pops what the original's call at the same position
     popped (a helper that leaves the cleanup to the callee works as in the game).
   - Up to 4096 callee calls per run.
+  - Tail jumps: the callee of a `jmp reg` / `jmp [mem]` gets the caller's own arguments, so the judge compares
+    the words it sees above its return address (the function's own argument words, at least 4). A port must
+    hand the caller's arguments on unchanged, as the original does.
+  - Steering keeps clean worlds that took different paths, flips two comparisons at once in a quarter of the
+    tries, tries values either side of every compared value, can have a callee write memory before it returns
+    (a count a function resets and a callee fills), and runs a short rescue search from tries that crash.
+  - Repair also fills a callee's out-parameter through the pointer the caller passed, and makes a callee
+    whose result it repaired return valid pointers on every later call.
+  - Random pointers leave the last 512 KB of the arena free, and the address space around the world regions
+    is reserved, so an overrun faults instead of writing into the judge.
   - The pop count of an indirect call no longer counts a saved EBX / ESI / EDI / EBP (pushed, then rewritten
     before the call) as an argument.
   - A difference on a world where the original read or wrote memory outside the world (a computed address that
@@ -123,7 +133,7 @@ Where things are:
 - To override a wrongly detected callee (stack size, float result, which registers it keeps), ask the coordinator; do not
   edit `callees.toml` yourself.
 - Judge source hash (SHA-256 of `crates/sr2-judge/src/*.rs`, `build.rs`, `callees.toml` and `crates/sr2-hook/src/registry.rs`):
-  `c8b76d4624055f932d184abd067ae6726fb4e4335844ae837bbd4a162c1b9d0a`. If a run prints a different hash, stop and tell the coordinator.
+  `3a1ad2d3e65845b15e6d7e44ad45ac1955215c914ae0d8b60e965998318a0da1`. If a run prints a different hash, stop and tell the coordinator.
 
 ## Checks
 - Pure functions: a relocated-original shadow (detour::relocate) for the first 3000 calls, keeping the

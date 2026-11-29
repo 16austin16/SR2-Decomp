@@ -38,6 +38,12 @@ pub struct World {
     pub overlay: Vec<(usize, u32)>,
     /// Repairs: (stub call sequence number, EAX it returns).
     pub ret_ov: Vec<(u32, u32)>,
+    /// Callee side effects: (stub call sequence number, address, dword the callee writes there before returning).
+    pub stub_wr: Vec<(u32, u32, u32)>,
+    /// Repairs: callees (stub ids) whose every call returns a valid object pointer.
+    pub ptr_ids: Vec<u32>,
+    /// Callee out-parameters: (stub call sequence number, stack argument k, dword the callee writes through it).
+    pub stub_out: Vec<(u32, u8, u32)>,
 }
 
 // ---- a Lua 5.1 state for the script bindings (luafn_*) ------------------------------------------------
@@ -114,7 +120,7 @@ pub fn fill_lua(seed: u64) {
 
 fn arena_ptr(r: &mut Rng) -> u32 {
     // Half of the pointers land in the first 64 KB, which keeps chains of dereferences short.
-    let span = if r.below(2) == 0 { 0x1_0000 } else { ARENA_SIZE as u32 - 0x100 };
+    let span = if r.below(2) == 0 { 0x1_0000 } else { PTR_SPAN as u32 };
     let p = ARENA_BASE as u32 + (r.below(span / 4)) * 4;
     // A third are object-aligned (64 bytes), where fill_arena often puts a vtable pointer.
     if r.below(3) == 0 { p & !0x3F } else { p }
@@ -178,6 +184,9 @@ fn reg_value(r: &mut Rng, rich: bool) -> u32 {
 
 pub const PAGE: usize = 0x1000;
 pub const ARENA_PAGES: usize = ARENA_SIZE / PAGE;
+/// Random pointers land in the arena's first PTR_SPAN bytes: the rest is headroom, so a buffer a callee hands back
+/// near the top still has room for the elements a function writes into it.
+pub const PTR_SPAN: usize = ARENA_SIZE - 0x8_0000;
 
 // The arena is filled lazily: every page starts inaccessible, and the first access to it (from the code under
 // test, a stub or the judge) fills it from (seed, page) and makes it read / write. A function touches a handful of
@@ -295,5 +304,5 @@ pub fn make(seed: u64, info: &FnInfo) -> World {
         stubs::ARENA_LO = ARENA_BASE as u32;
         stubs::ARENA_LEN = ARENA_SIZE as u32;
     }
-    World { regs, stack, xmm, globals, lua: false, overlay: Vec::new(), ret_ov: Vec::new() }
+    World { regs, stack, xmm, globals, lua: false, overlay: Vec::new(), ret_ov: Vec::new(), stub_wr: Vec::new(), ptr_ids: Vec::new(), stub_out: Vec::new() }
 }

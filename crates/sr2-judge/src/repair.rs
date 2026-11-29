@@ -97,8 +97,11 @@ fn source_of(env: &Env, log: &[[u32; 9]], from: usize, mut reg: usize) -> Option
         let fc = ins.flow_control();
         if reg == 0 && matches!(fc, FlowControl::Call | FlowControl::IndirectCall) {
             // EAX from a callee: the stub call this one led to.
-            let seq = log[..(j + 2).min(log.len())].iter().filter(|e| is_stub_entry(e[0])).count();
-            return if seq == 0 { None } else { Some(Source::Ret(seq as u32 - 1)) };
+            // The stub this call led to: the first stub entry after it (a direct call goes through the patched
+            // callee entry first, an import or indirect call straight to its stub).
+            let k = log[j + 1..from.min(log.len())].iter().position(|e| is_stub_entry(e[0]))? + j + 1;
+            let seq = log[..=k].iter().filter(|e| is_stub_entry(e[0])).count();
+            return Some(Source::Ret(seq as u32 - 1));
         }
         if ins.op_count() == 0 || ins.op0_kind() != OpKind::Register || reg_idx(ins.op0_register()) != Some(reg) {
             continue;
@@ -125,7 +128,7 @@ fn repair_once(env: &Env, info: &FnInfo, w: &mut World, lo: u32, hi: u32, salt: 
     let fregs = unsafe { sys::FAULT_REGS };
     let ptr = {
         let h = splitmix(salt);
-        let pages = (ARENA_SIZE / world::PAGE) as u64;
+        let pages = (world::PTR_SPAN / world::PAGE) as u64;
         (ARENA_BASE as u64 + (1 + h % (pages - 2)) * world::PAGE as u64 + ((h >> 24) & 0x3F) * 64) as u32
     };
     let ind = unsafe { stubs::IND_STUB };
@@ -178,13 +181,33 @@ fn repair_once(env: &Env, info: &FnInfo, w: &mut World, lo: u32, hi: u32, salt: 
             {
                 w.overlay.retain(|(g, _)| *g != au);
                 w.overlay.push((au, value));
+            } else if (exec::STACK_BASE..exec::ESP_IN).contains(&au) {
+                // A local the function passed by address to a callee (an out-parameter) and never set: the last
+                // callee that got its address writes the value through that argument.
+                let log2: &[[u32; 9]] = unsafe { let p = &*(&raw const sys::STEP_LOG); &p[..sys::STEP_N] };
+                let calls = log2.iter().filter(|e| is_stub_entry(e[0])).count();
+                let rec = unsafe { &*(&raw const stubs::LOG) };
+                let hit = (0..calls.min(stubs::LOG_CAP)).rev().find_map(|q| {
+                    rec[q].stack.iter().position(|&x| x == a).map(|k| (q as u32, k as u8))
+                });
+                let (q, k) = hit?;
+                w.stub_out.retain(|(s, j, _)| !(*s == q && *j == k));
+                w.stub_out.push((q, k, value));
             } else {
-                return None; // a local of the function itself, or unmapped memory
+                return None; // unmapped memory
             }
         }
         Source::Ret(seq) => {
             w.ret_ov.retain(|(s, _)| *s != seq);
             w.ret_ov.push((seq, value));
+            // A callee that returned a bad pointer once is made to return valid ones on every call (a loop that
+            // calls it 128 times needs no 128 repairs).
+            if value != ind {
+                let id = unsafe { (*(&raw const stubs::LOG))[(seq as usize).min(stubs::LOG_CAP - 1)].id };
+                if !w.ptr_ids.contains(&id) && w.ptr_ids.len() < 16 {
+                    w.ptr_ids.push(id);
+                }
+            }
         }
         Source::Reg(k) => w.regs[k] = value,
     }
@@ -208,7 +231,11 @@ pub fn repair(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, w: &mut Wor
         if f.0 != 0xC000_0005 {
             break;
         }
-        let Some(src) = repair_once(env, info, w, lo, hi, seed ^ (k as u64 + 1) * 0x9E37) else { break };
+        let got = repair_once(env, info, w, lo, hi, seed ^ (k as u64 + 1) * 0x9E37);
+        if std::env::var("SR2J_REPDBG").is_ok() {
+            println!("      repair {k}: fault {:#x} at {:#x} steps {} -> {got:?}", f.0, sys::FAULT_ADDR.load(std::sync::atomic::Ordering::SeqCst), unsafe { sys::STEP_N });
+        }
+        let Some(src) = got else { break };
         if last == Some(src) {
             break; // the same repair again: no progress
         }
@@ -227,6 +254,8 @@ enum Loc {
     Stack(usize),
     Reg(usize),
     Ret(u32),
+    /// The `.0`th callee writes the dword at `.1` before returning.
+    Wr(u32, u32),
 }
 
 /// Everything the original read on `w`: the memory operands of the instructions it ran in the body, every callee
@@ -274,7 +303,17 @@ fn read_locations(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, w: &Wor
         let Some(ins) = decode(env, step[0]) else { continue };
         let regs: [u32; 8] = step[1..9].try_into().unwrap();
         if matches!(ins.mnemonic(), Mnemonic::Cmp | Mnemonic::Test) && ins.op_count() == 2 {
+            let n0 = hints.len();
             compare_hints(env, &log, si, &ins, &regs, &to_loc, &mut hints);
+            // The same value written by the last callee: the function may have set the word itself before the
+            // call (a count reset, then filled by the callee).
+            if calls > 0 {
+                let extra: Vec<(Loc, u32)> = hints[n0..]
+                    .iter()
+                    .filter_map(|&(l, v)| if let Loc::Mem(a) = l { Some((Loc::Wr(calls - 1, a), v)) } else { None })
+                    .collect();
+                hints.extend(extra);
+            }
         }
         for k in 0..ins.op_count() {
             if ins.op_kind(k) != OpKind::Memory {
@@ -371,10 +410,10 @@ fn compare_hints(env: &Env, log: &[[u32; 9]], si: usize, ins: &Instruction, regs
         }
         let Some(o) = other else { continue };
         put(o);
-        if imm {
-            put(o.wrapping_add(1));
-            put(o.wrapping_sub(1));
-        }
+        // Either side of the boundary too: `jl` / `jg` / `jb` / `ja` branches need a value past it.
+        let _ = imm;
+        put(o.wrapping_add(1));
+        put(o.wrapping_sub(1));
     }
 }
 
@@ -398,6 +437,10 @@ fn mutate(w: &mut World, loc: Loc, v: u32) {
             w.ret_ov.retain(|(x, _)| *x != s);
             w.ret_ov.push((s, v));
         }
+        Loc::Wr(s, a) => {
+            w.stub_wr.retain(|(x, y, _)| !(*x == s && *y == a));
+            w.stub_wr.push((s, a, v));
+        }
     }
 }
 
@@ -419,17 +462,28 @@ pub fn steer(env: &mut Env, e: &RegEntry, info: &FnInfo, pool: &mut Vec<(u64, Wo
     }
     let t0 = std::time::Instant::now();
     let mut locs: Vec<Option<(Vec<Loc>, Vec<(Loc, u32)>)>> = vec![None; pool.len()];
+    let mut rescued_tries = 0u32;
     let mut r = splitmix(e.addr as u64 ^ 0x57EE_2000);
     let mut next = || {
         r = splitmix(r);
         r
     };
     while (covered.iter().any(|c| !*c) || s.clean < need) && s.tries < 4000 && t0.elapsed().as_secs() < 12 {
-        let i = (next() % pool.len() as u64) as usize;
-        let (seed, base) = (pool[i].0, pool[i].1.clone());
-        if locs[i].is_none() {
-            locs[i] = Some(read_locations(env, e, info, seed, &base));
+        // Two worlds drawn; the one whose run made more comparisons (it got further) is mutated.
+        let mut i = (next() % pool.len() as u64) as usize;
+        {
+            let j = (next() % pool.len() as u64) as usize;
+            for k in [i, j] {
+                if locs[k].is_none() {
+                    let (sd, w) = (pool[k].0, pool[k].1.clone());
+                    locs[k] = Some(read_locations(env, e, info, sd, &w));
+                }
+            }
+            if locs[j].as_ref().unwrap().1.len() > locs[i].as_ref().unwrap().1.len() {
+                i = j;
+            }
         }
+        let (seed, base) = (pool[i].0, pool[i].1.clone());
         let (l, hints) = locs[i].as_ref().unwrap();
         if l.is_empty() {
             continue;
@@ -440,7 +494,7 @@ pub fn steer(env: &mut Env, e: &RegEntry, info: &FnInfo, pool: &mut Vec<(u64, Wo
             hints[((h >> 1) % hints.len() as u64) as usize]
         } else {
             let loc = l[(next() % l.len() as u64) as usize];
-            let ptr = (ARENA_BASE as u64 + (1 + h % ((ARENA_SIZE / world::PAGE) as u64 - 2)) * world::PAGE as u64 + ((h >> 24) & 0x3F) * 64) as u32;
+            let ptr = (ARENA_BASE as u64 + (1 + h % ((world::PTR_SPAN / world::PAGE) as u64 - 2)) * world::PAGE as u64 + ((h >> 24) & 0x3F) * 64) as u32;
             let v = match next() % 12 {
                 0 => 0,
                 1 => 1,
@@ -457,6 +511,13 @@ pub fn steer(env: &mut Env, e: &RegEntry, info: &FnInfo, pool: &mut Vec<(u64, Wo
         };
         let mut w2 = base;
         mutate(&mut w2, loc, v);
+        // A quarter of the tries flip a second comparison too: some branches need two conditions at once.
+        if hints.len() > 1 && next() % 4 == 0 {
+            let (l2, v2) = hints[(next() % hints.len() as u64) as usize];
+            if l2 != loc {
+                mutate(&mut w2, l2, v2);
+            }
+        }
         s.tries += 1;
         if std::env::var("SR2J_STEERDBG").is_ok() {
             println!("    steer try {} seed {seed:#x}: {loc:?} = {v:#x}", s.tries);
@@ -474,6 +535,14 @@ pub fn steer(env: &mut Env, e: &RegEntry, info: &FnInfo, pool: &mut Vec<(u64, Wo
                     println!("      repaired: overlay {:x?} ret {:x?} regs {:x?} stack {:x?}", w2.overlay, w2.ret_ov, w2.regs, &w2.stack[..6]);
                 }
                 res = crate::judge::run_case(env, e, info, seed, dbg, &w2);
+            }
+            // Still crashing: a short search from this world (the comparisons its own run made), for paths
+            // that need one more condition set before they run through.
+            if matches!(res, crate::judge::CaseResult::BothFault) && rescued_tries < 64 {
+                rescued_tries += 1;
+                if let Some(r2) = rescue(env, e, info, seed, &mut w2, 8) {
+                    res = r2;
+                }
             }
         }
         if dbg {
@@ -538,7 +607,7 @@ pub fn rescue(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, w: &mut Wor
             let v = match h % 4 {
                 0 => 0,
                 1 => 1,
-                2 => (ARENA_BASE as u64 + (1 + (h >> 8) % ((ARENA_SIZE / world::PAGE) as u64 - 2)) * world::PAGE as u64) as u32,
+                2 => (ARENA_BASE as u64 + (1 + (h >> 8) % ((world::PTR_SPAN / world::PAGE) as u64 - 2)) * world::PAGE as u64) as u32,
                 _ => (h >> 40) as u32 & 0xFF,
             };
             (loc, v)

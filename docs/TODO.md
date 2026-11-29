@@ -50,8 +50,18 @@ The work agreed for later, in rough priority order. Done items move to the commi
      - Editing the co-op session name (pause menu, Coop tab) crashes in frame::overlays_render (the overlay list
        pointer at 0xEAC4E0 is null while the count still has entries). Not from rounds 10/11 (it crashes with
        them skipped). Low priority: the co-op system is GameSpy-based and will be redone.
-     - Tail jumps: the judge does not compare the arguments a `jmp reg` / `jmp [mem]` hands on. 31 round 10/11
-       ports ending in one are EXCLUDED in portlib (0x6F4550 crashed a mission). Teach the judge, then re-judge.
+     - (Done 2026-11-28: the judge compares the arguments a tail jump hands on. Of the 31 excluded round 10/11
+       tail-jmp ports, 19 pass and are installed again; 12 FAIL and stay excluded.) Older play-tested ports that
+       now FAIL this check (they call the method without the caller's arguments): 0x4AC0E0, 0x603E30, 0x70BC00,
+       0x70BE30, 0x9FE7B0, 0x9FEB10, 0xA5FDD0, 0xA77920, 0xAD33B0, 0xB8A050, 0xD186B0, 0xD187D0 (mostly
+       vhashtable::reset and gr_vertex_buffer::Release). Fix: forward the caller's stack words at the tail call.
+     - 18 INCONCLUSIVE left (all ports at 200 cases: PASS 5450, FAIL 737, INC 18, ERROR 1): low coverage needing
+       three or more conditions (ai_order_k0b/k1a net read/write, cam_4938c0, misc_packet_sub_0b, net_object_*,
+       nav_route_record_free, vint_value_equals, physics_contact_lists_init, ...), and two that never run clean:
+       net_pool_find_by_id_c (a pointer computed from two globals) and mission_restart_from_checkpoint (333 blocks).
+     - 0xA77940 vhashtable::clear_buckets_7 kills the judge process (0xC0000409) once repair gives its loop a valid
+       buffer and a huge count; not a panic, not the watchdog, not a stack overflow. Judged with SR2J_NOREPAIR it
+       passes.
      - luafn_is_signed_in (round 10): ECX after the cookie-check stub differs between the original and the port.
    - **More realistic random worlds**, to turn the ~265 INCONCLUSIVE ports into real verdicts. INCONCLUSIVE means
      that over 80% of the random cases crash on both sides before doing much, so most of the function goes untested.

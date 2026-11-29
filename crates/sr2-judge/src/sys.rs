@@ -105,6 +105,19 @@ pub fn run_child(base: usize, size: usize, args: &str, mut on_line: impl FnMut(&
     }
 }
 
+/// Reserve `size` bytes at `addr` as inaccessible address space, so nothing else (the judge's own heap) is ever
+/// placed there: a test run that overruns a world region faults instead of writing into the judge. Best effort.
+pub fn reserve_guard(addr: usize, size: usize) {
+    unsafe {
+        let p = VirtualAlloc(addr as *const c_void, size, MEM_RESERVE, windows_sys::Win32::System::Memory::PAGE_NOACCESS);
+        if std::env::var("SR2J_REPDBG").is_ok() {
+            let mut m: windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            windows_sys::Win32::System::Memory::VirtualQuery(addr as *const c_void, &mut m, std::mem::size_of_val(&m));
+            println!("guard {addr:#x}+{size:#x}: {:?} state {:#x} protect {:#x} base {:#x}", p, m.State, m.Protect, m.AllocationBase as usize);
+        }
+    }
+}
+
 /// Commit `size` bytes at exactly `addr`.
 pub fn alloc_fixed(addr: usize, size: usize, exec: bool) -> *mut u8 {
     let p = unsafe {
@@ -182,6 +195,8 @@ fn is_fault(code: u32) -> bool {
 }
 
 pub static VEH_DBG: AtomicBool = AtomicBool::new(false);
+/// Nonzero while the fault handler runs (the watchdog must not redirect the thread then).
+pub static IN_VEH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The handler runs on the thread's real TLS array: a run has the game's fake one in place (exec::run).
 unsafe extern "system" fn veh(ep: *mut EXCEPTION_POINTERS) -> i32 {
@@ -194,7 +209,14 @@ unsafe extern "system" fn veh(ep: *mut EXCEPTION_POINTERS) -> i32 {
         if real != 0 {
             *slot = real;
         }
+        IN_VEH.fetch_add(1, Ordering::SeqCst);
         let r = veh_inner(ep);
+        IN_VEH.fetch_sub(1, Ordering::SeqCst);
+        if r == 0 && VEH_DBG.load(Ordering::Relaxed) {
+            let rec = (*ep).ExceptionRecord;
+            let c = &*(*ep).ContextRecord;
+            println!("      veh PASSES ON {:#x} at {:#x} esp {:#x} in_case {}", (*rec).ExceptionCode as u32, c.Eip, c.Esp, IN_CASE.load(Ordering::Relaxed));
+        }
         *slot = was;
         r
     }
@@ -313,6 +335,9 @@ pub fn install_fault_machinery(exit_eip: usize) {
             PANICKED.store(true, Ordering::SeqCst);
             FAULT_CODE.store(PANIC, Ordering::SeqCst);
             FAULT_ADDR.store(0, Ordering::SeqCst);
+            if std::env::var("SR2J_REPDBG").is_ok() {
+                eprintln!("panic in case: {info}");
+            }
             if let Ok(mut m) = PANIC_MSG.lock() {
                 *m = info.to_string().replace('\n', " ");
             }
@@ -323,14 +348,27 @@ pub fn install_fault_machinery(exit_eip: usize) {
     std::thread::spawn(|| {
         loop {
             std::thread::sleep(std::time::Duration::from_millis(50));
-            if IN_CASE.load(Ordering::SeqCst) && tick().wrapping_sub(RUN_START.load(Ordering::SeqCst)) > RUN_LIMIT_MS {
+            if IN_CASE.load(Ordering::SeqCst) && tick().wrapping_sub(RUN_START.load(Ordering::SeqCst)) > RUN_LIMIT_MS && std::env::var("SR2J_NOWATCH").is_err() {
                 unsafe {
                     let h = MAIN_THREAD.load(Ordering::SeqCst) as HANDLE;
                     SuspendThread(h);
                     if IN_CASE.load(Ordering::SeqCst) {
                         let mut c: CONTEXT = std::mem::zeroed();
                         c.ContextFlags = 0x0001_0007; // CONTEXT_i386 | CONTROL | INTEGER | SEGMENTS
-                        if GetThreadContext(h, &mut c) != 0 {
+                        // Only redirect a thread running the case's own code (the game image, the stubs and
+                        // vtable page, or the judge / port module), never one inside the fault handler or the
+                        // system's exception dispatch: changing its context there makes Windows fast-fail.
+                        let ok = GetThreadContext(h, &mut c) != 0 && IN_VEH.load(Ordering::SeqCst) == 0 && {
+                            let e = c.Eip as usize;
+                            crate::image::in_image(e)
+                                || (crate::stubs::STUB_BASE..crate::stubs::STUB_BASE + 0x10_0000).contains(&e)
+                                || (e >= HOST_LO.load(Ordering::Relaxed) as usize && e < HOST_HI.load(Ordering::Relaxed) as usize)
+                        };
+                        if !ok {
+                            ResumeThread(h);
+                            continue; // try again on the next tick
+                        }
+                        {
                             c.Eip = EXIT_EIP.load(Ordering::SeqCst) as u32;
                             c.EFlags &= !0x100;
                             FAULT_CODE.store(HANG, Ordering::SeqCst);

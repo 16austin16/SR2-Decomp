@@ -100,6 +100,12 @@ impl Env {
         sys::alloc_fixed(stubs::STUB_BASE, stubs::MAX_STUBS * stubs::STUB_SLOT, true);
         sys::alloc_fixed(stubs::VT_BASE, stubs::VT_SIZE, false);
         sys::alloc_fixed(world::LUA_BASE, world::LUA_SIZE, false);
+        // Guard space around the world regions: an overrun (a loop over a random count) faults there.
+        sys::reserve_guard(ARENA_BASE + ARENA_SIZE, 0x0100_0000);
+        sys::reserve_guard(ARENA_BASE - 0x1_0000, 0x1_0000);
+        sys::reserve_guard(exec::STACK_BASE + exec::STACK_SIZE, 0x0010_0000);
+        sys::reserve_guard(world::LUA_BASE + 0x1_0000, 0x0010_0000);
+        sys::reserve_guard(stubs::VT_BASE + 0x1_0000, 0x0010_0000);
         exec::install_faults();
         world::init_arena();
         Env { img: Image::map(), an: Analyzer::new() }
@@ -232,7 +238,10 @@ fn compare(a: &RunResult, b: &RunResult, info: &FnInfo) -> Vec<String> {
             }
             // An indirect call compares the dwords its own site pops (the original's site), not the largest site's.
             let n = if c.indirect && x.ret == exit {
-                0 // a tail jump: the argument slots it rewrote are compared as the stack above the return address
+                // A tail jump: the callee takes the caller's own arguments (and returns to the caller). Compare
+                // what it sees above its return address: the function's own argument words (at least 4 for a
+                // cdecl function, whose count the judge cannot know).
+                (info.own_ret_n as usize / 4).max(4)
             } else if c.indirect && x.pop != u16::MAX {
                 x.pop as usize / 4
             } else {
@@ -449,7 +458,7 @@ fn run_case_raw(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, verbose: 
 
 /// Coverage comes from a third, traced run of the original on the same world, only for cases that matched: the trap
 /// flag's exception frames land on the test stack and would change what the compared runs see in uninitialised locals.
-pub(crate) fn cover_pass(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, w: &world::World, c: &mut [bool]) {
+pub(crate) fn cover_pass(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, w: &world::World, c: &mut [bool]) -> Vec<bool> {
     unsafe { sys::HIT = [false; 4096] };
     sys::TRACE.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = run_world(env, e, info, seed, w);
@@ -460,6 +469,7 @@ pub(crate) fn cover_pass(env: &mut Env, e: &RegEntry, info: &FnInfo, seed: u64, 
             c[k] = true;
         }
     }
+    hits
 }
 
 /// Run only the original bytes on `seed`'s world (arena from `arena`), then put memory back.
@@ -692,6 +702,7 @@ pub fn judge(env: &mut Env, e: &RegEntry, o: &Opts) -> Verdict {
     let no_trace = std::env::var("SR2J_NOTRACE").is_ok();
     let no_repair = std::env::var("SR2J_NOREPAIR").is_ok();
     let mut pool: Vec<(u64, world::World)> = Vec::new();
+    let mut paths: std::collections::HashSet<Vec<bool>> = std::collections::HashSet::new();
     let mut rescues = 0u32;
     const MIN_CLEAN: u32 = 40;
     const INC_CLEAN: u32 = 20;
@@ -720,11 +731,13 @@ pub fn judge(env: &mut Env, e: &RegEntry, o: &Opts) -> Verdict {
                 res = r;
             }
         }
-        if want_cov && matches!(res, CaseResult::Same) {
-            cover_pass(env, e, &info, seed, &w, &mut covered);
-        }
-        if matches!(res, CaseResult::Same) && pool.len() < 32 {
-            pool.push((seed, w.clone()));
+        // The steering pool keeps clean worlds that took a path no kept world took (their deeper comparisons
+        // are the hints that reach further), plus the first few.
+        if matches!(res, CaseResult::Same) {
+            let path = if want_cov { cover_pass(env, e, &info, seed, &w, &mut covered) } else { Vec::new() };
+            if pool.len() < 8 || (pool.len() < 64 && paths.insert(path)) {
+                pool.push((seed, w.clone()));
+            }
         }
         match res {
             CaseResult::BothFault => v.both_fault += 1,

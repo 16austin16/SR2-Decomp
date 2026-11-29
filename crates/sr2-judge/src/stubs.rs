@@ -86,6 +86,42 @@ pub fn set_orig_pops(calls: &[CallRec]) {
 pub static mut RET_OV: [(u32, u32); 64] = [(0, 0); 64];
 pub static mut RET_OV_N: usize = 0;
 
+/// Callee side effects for this run: (call sequence number, address, dword).
+pub static mut STUB_WR: [(u32, u32, u32); 64] = [(0, 0, 0); 64];
+pub static mut STUB_WR_N: usize = 0;
+
+/// Callees (stub ids) that return a valid object pointer on every call.
+pub static mut PTR_IDS: [u32; 16] = [u32::MAX; 16];
+pub static mut PTR_IDS_N: usize = 0;
+
+pub fn set_ptr_ids(v: &[u32]) {
+    unsafe {
+        let n = v.len().min(16);
+        PTR_IDS[..n].copy_from_slice(&v[..n]);
+        PTR_IDS_N = n;
+    }
+}
+
+/// Callee out-parameters for this run: (call sequence number, stack argument, dword written through it).
+pub static mut STUB_OUT: [(u32, u8, u32); 32] = [(0, 0, 0); 32];
+pub static mut STUB_OUT_N: usize = 0;
+
+pub fn set_stub_outs(v: &[(u32, u8, u32)]) {
+    unsafe {
+        let n = v.len().min(32);
+        STUB_OUT[..n].copy_from_slice(&v[..n]);
+        STUB_OUT_N = n;
+    }
+}
+
+pub fn set_stub_writes(v: &[(u32, u32, u32)]) {
+    unsafe {
+        let n = v.len().min(64);
+        STUB_WR[..n].copy_from_slice(&v[..n]);
+        STUB_WR_N = n;
+    }
+}
+
 pub fn set_ret_overrides(v: &[(u32, u32)]) {
     unsafe {
         let n = v.len().min(64);
@@ -114,14 +150,14 @@ fn mixed(r: u64) -> u32 {
                 0 => 0,
                 1 => 1,
                 2 => v % 17,
-                _ => ARENA_LO + (v % (ARENA_LEN / 4)) * 4,
+                _ => ARENA_LO + (v % (crate::world::PTR_SPAN as u32 / 4)) * 4,
             };
         }
         match r % 8 {
             0 => 0,
             1 => 1,
             2 => v % 17,
-            3 | 4 => ARENA_LO + (v % (ARENA_LEN / 4)) * 4,
+            3 | 4 => ARENA_LO + (v % (crate::world::PTR_SPAN as u32 / 4)) * 4,
             5 => 0xFFFF_FFFF,
             6 => v & 0xFF,
             // Top bit set: never a mapped address, so it cannot alias the judge's own memory.
@@ -190,9 +226,31 @@ pub extern "C" fn record(frame: *mut u32) -> u32 {
 
         let seq = SEQ;
         SEQ += 1;
+        for k in 0..STUB_WR_N {
+            let (s, a, v) = STUB_WR[k];
+            if s == seq {
+                *(a as *mut u32) = v;
+            }
+        }
+        for k in 0..STUB_OUT_N {
+            let (s, j, v) = STUB_OUT[k];
+            if s == seq && (j as usize) < NSTACK {
+                // Through the pointer the caller passed: the port's buffers are elsewhere than the original's.
+                let p = *frame.add(12 + j as usize) as usize;
+                let on_stack = (crate::exec::STACK_BASE..crate::exec::STACK_BASE + crate::exec::STACK_SIZE - 3).contains(&p);
+                let in_arena = (crate::world::ARENA_BASE..crate::world::ARENA_BASE + crate::world::ARENA_SIZE - 3).contains(&p);
+                if on_stack || in_arena {
+                    *(p as *mut u32) = v;
+                }
+            }
+        }
         let r = |salt: u64| splitmix(SEED ^ ((seq as u64) << 24) ^ salt);
         if info.clobber & 1 != 0 {
             *frame.add(7) = mixed(r(1));
+            if PTR_IDS[..PTR_IDS_N].contains(&(id as u32)) {
+                // Low in the arena: a callee handing back a buffer leaves the most room after it for its elements.
+                *frame.add(7) = ARENA_LO + ((r(9) >> 8) as u32 % (0x4_0000 / 0x40)) * 0x40;
+            }
             for k in 0..RET_OV_N {
                 if RET_OV[k].0 == seq {
                     *frame.add(7) = RET_OV[k].1;
