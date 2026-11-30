@@ -142,6 +142,11 @@ fn close_label_box(save: bool) {
     release_pause();
     SWALLOW_KEYS.store(true, Ordering::Relaxed);
     if save {
+        // Marking a point always records: switch logging on first if it is off (a point marked with logging off
+        // used to go nowhere, which lost a whole logged mission on 2026-11-29).
+        if !missionlog::status().on {
+            missionlog::set_on(true);
+        }
         missionlog::mark_labeled(text.trim());
         let n = missionlog::status().point;
         lock().status = format!("marked point {n}");
