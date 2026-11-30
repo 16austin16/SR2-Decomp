@@ -71,6 +71,11 @@ The work agreed for later, in rough priority order. Done items move to the commi
        0x6942D0 gamesave_s04) that wrote results into their own stack argument slots passed the judge and crashed
        chunk loading in game. Reverted and excluded. The judge should compare the words above the return address
        against what a real caller keeps there (the caller's own locals), not only the function's argument count.
+     - (Done 2026-11-29: the 4 lifted ports work; the crash came from the in-game shadow-compare window, whose
+       recording pass ran the Rust body on the real argument slots. sewage_info::load_from_table passed a callee its
+       own return-address slot; the judge counts any two stack pointers as equal, so it could not see it.) Still
+       excluded: 0x72A100 / 0xBB8A10 hkvector4 stores (Havok contact solver crash, no cause found; maybe the shadow
+       window). Judge follow-up: compare stack pointers passed to callees relative to the entry ESP.
      - The judge now fills the test stack with stale words (f13d95a): 83 more installed ports failed and are excluded,
        17 judge-excluded ones passed and are back.
      - Judge: likely false positives from the pop-count guess at indirect calls (merged `add esp` cleanup, or a

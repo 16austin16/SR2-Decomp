@@ -2424,6 +2424,26 @@ macro_rules! leaf_rw {
     };
 }
 
+macro_rules! leaf_rw_args {
+    ($f:ident, $run:ident, $w:ident, $n:expr) => {
+        fn $run(p: &mut Pushad, a: *const u32) {
+            $f(p, a, &mut RealMem)
+        }
+        // The recording pass must not touch the caller's real argument slots (the body writes its
+        // scratch values there, like the original): it runs on a copy.
+        fn $w(p: &Pushad, a: *const u32) -> [(usize, usize); 4] {
+            let mut copy = [0u32; $n];
+            for i in 0..$n {
+                copy[i] = unsafe { *a.add(i) };
+            }
+            rec_writes(|m| {
+                let mut q = *p;
+                $f(&mut q, copy.as_mut_ptr() as *const u32, m)
+            })
+        }
+    };
+}
+
 // --- vhashtable<>::clear_buckets, hand-written (the machine translation was ~100x too slow) ----------
 // Original: eax = 0; if [ecx+4] != 0 { do { edx = [ecx+8]; elem(edx, eax) = fill; eax += 1 } while eax < [ecx+4] }.
 // Count and bucket pointer are re-read every iteration, like the original.
@@ -8392,6 +8412,7 @@ fn f_4ac000(p: &mut Pushad, a: *const u32, m: &mut dyn Mem) {
             4 => {
                 p.ecx = m.rd((p.ecx.wrapping_add(0x8)) as usize);
                 av[1] = p.ecx;
+                unsafe { *(a as *mut u32).add(1) = av[1]; }
                 pc = 5; continue;
             }
             5 => {
@@ -8481,7 +8502,7 @@ fn f_4ac000(p: &mut Pushad, a: *const u32, m: &mut dyn Mem) {
         }
     }
 }
-leaf_rw!(f_4ac000, r_4ac000, w_4ac000);
+leaf_rw_args!(f_4ac000, r_4ac000, w_4ac000, 3);
 
 #[allow(unused_assignments, unused_variables, unused_mut, unused_parens)]
 fn f_4c8a40(p: &mut Pushad, a: *const u32, m: &mut dyn Mem) {
@@ -9458,6 +9479,7 @@ fn f_6942d0(p: &mut Pushad, a: *const u32, m: &mut dyn Mem) {
                 let t = fl_logic(r, 32); (zf, sf, cf, of) = (t.zf, t.sf, false, false);
                 m.wd((0x27ABD00u32) as usize, p.eax);
                 av[0] = 0x0u32;
+                unsafe { *(a as *mut u32).add(0) = av[0]; }
                 if (zf || sf != of) { pc = 12; continue; }
                 pc = 1; continue;
             }
@@ -9573,6 +9595,7 @@ fn f_6942d0(p: &mut Pushad, a: *const u32, m: &mut dyn Mem) {
                 let x = p.eax; let y = m.rd((0x27ABD00u32) as usize); let t = fl_sub(x, y, 0, 32);
                 (zf, sf, cf, of) = (t.zf, t.sf, t.cf, t.of);
                 av[0] = p.eax;
+                unsafe { *(a as *mut u32).add(0) = av[0]; }
                 if (sf != of) { pc = 2; continue; }
                 pc = 11; continue;
             }
@@ -9590,7 +9613,7 @@ fn f_6942d0(p: &mut Pushad, a: *const u32, m: &mut dyn Mem) {
         }
     }
 }
-leaf_rw!(f_6942d0, r_6942d0, w_6942d0);
+leaf_rw_args!(f_6942d0, r_6942d0, w_6942d0, 1);
 
 #[allow(unused_assignments, unused_variables, unused_mut, unused_parens)]
 fn f_694ba0(p: &mut Pushad, a: *const u32, m: &mut dyn Mem) {
@@ -14302,6 +14325,7 @@ fn f_9fe6b0(p: &mut Pushad, a: *const u32, m: &mut dyn Mem) {
                 let r = (p.ebp) & (p.ebp);
                 let t = fl_logic(r, 32); (zf, sf, cf, of) = (t.zf, t.sf, false, false);
                 av[1] = 0x0u32;
+                unsafe { *(a as *mut u32).add(1) = av[1]; }
                 if (cf || zf) { pc = 7; continue; }
                 pc = 1; continue;
             }
@@ -14352,6 +14376,7 @@ fn f_9fe6b0(p: &mut Pushad, a: *const u32, m: &mut dyn Mem) {
                 let x = p.eax; let y = p.ebp; let t = fl_sub(x, y, 0, 32);
                 (zf, sf, cf, of) = (t.zf, t.sf, t.cf, t.of);
                 av[1] = p.eax;
+                unsafe { *(a as *mut u32).add(1) = av[1]; }
                 if cf { pc = 2; continue; }
                 pc = 7; continue;
             }
@@ -14383,7 +14408,7 @@ fn f_9fe6b0(p: &mut Pushad, a: *const u32, m: &mut dyn Mem) {
         }
     }
 }
-leaf_rw!(f_9fe6b0, r_9fe6b0, w_9fe6b0);
+leaf_rw_args!(f_9fe6b0, r_9fe6b0, w_9fe6b0, 3);
 
 #[allow(unused_assignments, unused_variables, unused_mut, unused_parens)]
 fn f_a009c0(p: &mut Pushad, a: *const u32, m: &mut dyn Mem) {
@@ -14845,6 +14870,7 @@ fn f_ad32a0(p: &mut Pushad, a: *const u32, m: &mut dyn Mem) {
                 let r = (p.ebp) & (p.ebp);
                 let t = fl_logic(r, 32); (zf, sf, cf, of) = (t.zf, t.sf, false, false);
                 av[1] = 0x0u32;
+                unsafe { *(a as *mut u32).add(1) = av[1]; }
                 if (cf || zf) { pc = 9; continue; }
                 pc = 1; continue;
             }
@@ -14907,6 +14933,7 @@ fn f_ad32a0(p: &mut Pushad, a: *const u32, m: &mut dyn Mem) {
                 let x = p.eax; let y = p.ebp; let t = fl_sub(x, y, 0, 32);
                 (zf, sf, cf, of) = (t.zf, t.sf, t.cf, t.of);
                 av[1] = p.eax;
+                unsafe { *(a as *mut u32).add(1) = av[1]; }
                 if cf { pc = 2; continue; }
                 pc = 9; continue;
             }
@@ -14938,7 +14965,7 @@ fn f_ad32a0(p: &mut Pushad, a: *const u32, m: &mut dyn Mem) {
         }
     }
 }
-leaf_rw!(f_ad32a0, r_ad32a0, w_ad32a0);
+leaf_rw_args!(f_ad32a0, r_ad32a0, w_ad32a0, 3);
 
 #[allow(unused_assignments, unused_variables, unused_mut, unused_parens)]
 fn f_b69150(p: &mut Pushad, a: *const u32, m: &mut dyn Mem) {

@@ -8,7 +8,7 @@ This repo contains no game files. You need your own copy of the game.
 
 ![Progress: functions and code running in Rust, by area](docs/img/progress.svg)
 
-- **7,006 functions run in Rust**, about 24% of the game's functions and 8% of its code. Every one passes the judge; ports that fail it stay switched off until they are redone.
+- **7,011 functions run in Rust**, about 24% of the game's functions and 8% of its code. Every one passes the judge; ports that fail it stay switched off until they are redone.
 - **16,581 functions are identified** (named), about half of the game.
 
 ## How it works

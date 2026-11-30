@@ -304,7 +304,6 @@ pub(crate) const EXCLUDED: &[(usize, &str)] = &[
     (0xBF65F0, "aabb_point_dist_sq_x87: crashed loading a save (jumped to a float), 2026-11-26"),
     (0xBB8A10, "hkvector4_equal_store: crashed in the Havok contact solver, 2026-11-26"),
     (0x72A100, "hkvector4_less_store: crashed in the Havok contact solver, 2026-11-26"),
-    (0x5B3E20, "sewage_info::load_from_table: crashed loading activities, 2026-11-28"),
 
 
     (0x5C7A10, "fuzz_crime_purse_snatch::enter_state3 (q2): FAIL (fault) on the coordinator re-judge, 2026-11-28"),
@@ -670,10 +669,6 @@ pub(crate) const EXCLUDED: &[(usize, &str)] = &[
     (0xBDEAB0, "vec3_dist_xz_regs: FAILs the judge after the 2026-11-29 changes (stale stack words / merged cleanup / hang rules)"),
     (0xCEE7E0, "hkpVehicleDefaultEngine::vf3: FAILs the judge after the 2026-11-29 changes (stale stack words / merged cleanup / hang rules)"),
     (0xCF7760, "world_mesh_record_set_instance_data: FAILs the judge after the 2026-11-29 changes (stale stack words / merged cleanup / hang rules)"),
-    (0x4AC000, "vhashtable<>::find: the lifted port writing results into its stack argument slot crashed chunk loading (2026-11-29); reverted, still FAILs the judge"),
-    (0x6942D0, "gamesave_s04: the lifted port writing results into its stack argument slot crashed chunk loading (2026-11-29); reverted, still FAILs the judge"),
-    (0x9FE6B0, "vhashtable<>::find_4: the lifted port writing results into its stack argument slot crashed chunk loading (2026-11-29); reverted, still FAILs the judge"),
-    (0xAD32A0, "vhashtable<>::find_8: the lifted port writing results into its stack argument slot crashed chunk loading (2026-11-29); reverted, still FAILs the judge"),
 ];
 
 pub(crate) fn replace_pinned(name: &str, addr: usize, body: &[u8], thunk: usize) -> bool {

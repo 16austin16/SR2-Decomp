@@ -1478,7 +1478,9 @@ extern "C" fn p_sewage_load(r: &mut Pushad, a: *const u32) {
         s.call(0x53D7C0, &f);
         let f = frame(a, &[], &saved);
         s.call(0x5B35B0, &f);
-        let arg = (a as u32).wrapping_sub(4);
+        // original: lea ecx, [esp+0x18] after 0x53D7C0 popped its two words = the address of the second
+        // stack argument (entry ESP + 8); 0xBDCB30 writes its result through it.
+        let arg = (a as u32).wrapping_add(4);
         s.eax = 0;
         s.ecx = 0x00DE_2AF8;
         let f = frame(a, &[arg], &saved);
