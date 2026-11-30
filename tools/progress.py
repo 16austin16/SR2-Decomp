@@ -107,7 +107,7 @@ def render(stats, areas, out):
     y = 78
     s = stats
     parts.append(bar(pad, y, inner, s["rust_n"] / s["total_n"], "Functions running in Rust",
-                     f'{s["rust_n"]} of ~{s["total_n"]:,} ({100 * s["rust_n"] / s["total_n"]:.2f}%)', "rust"))
+                     f'{s["rust_n"]:,} of ~{s["total_n"]:,} ({100 * s["rust_n"] / s["total_n"]:.2f}%)', "rust"))
     y += 52
     parts.append(bar(pad, y, inner, s["rust_b"] / s["total_b"], "Code size running in Rust",
                      f'{s["rust_b"] / 1024:.1f} KB of ~{s["total_b"] / 1048576:.1f} MB ({100 * s["rust_b"] / s["total_b"]:.2f}%)', "rust"))
@@ -118,8 +118,8 @@ def render(stats, areas, out):
     parts.append(bar(pad, y, inner, s["named_n"] / s["total_n"], "Functions with descriptive names (identified minus Class::vfN placeholders)",
                      f'{s["named_n"]:,} of ~{s["total_n"]:,} ({100 * s["named_n"] / s["total_n"]:.1f}%)', "known"))
     y += 52
-    parts.append(bar(pad, y, inner, s["hand_n"] / s["total_n"], "Functions analysed by hand (named and documented, incl. Rust)",
-                     f'{s["hand_n"]} of ~{s["total_n"]:,} ({100 * s["hand_n"] / s["total_n"]:.2f}%)', "known"))
+    parts.append(bar(pad, y, inner, s["hand_n"] / s["total_n"], "Functions analyzed by hand (named and documented, incl. Rust)",
+                     f'{s["hand_n"]:,} of ~{s["total_n"]:,} ({100 * s["hand_n"] / s["total_n"]:.2f}%)', "known"))
     y += 52
     parts.append(bar(pad, y, inner, s["vnamed_n"] / s["virt_n"], "Virtual methods of game classes with real names (excl. Havok)",
                      f'{s["vnamed_n"]:,} of {s["virt_n"]:,} ({100 * s["vnamed_n"] / s["virt_n"]:.1f}%)', "known"))
